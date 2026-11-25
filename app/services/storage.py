@@ -28,6 +28,7 @@ import asyncio
 import logging
 import mimetypes
 import os
+import re
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -167,6 +168,9 @@ def _mtime_iso(p: Path) -> str:
     return datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc).isoformat()
 
 
+_TMP_NAME = re.compile(r"\.tmp-\d+$")  # an upload still being written (_upload_sync)
+
+
 # ── sync helpers ─────────────────────────────────────────────────────────────
 # Internal blocking implementations. The async public functions wrap these
 # in `asyncio.to_thread()` so the event loop stays free for other work.
@@ -183,31 +187,35 @@ def _list_files_sync(user_id: UUID, prefix: str, limit: int) -> list[dict[str, A
     out: list[dict[str, Any]] = []
     try:
         entries = sorted(
-            (p for p in base.iterdir() if not p.name.startswith(".")),
+            (p for p in base.iterdir() if not p.name.startswith(".") and not _TMP_NAME.search(p.name)),
             key=lambda p: p.name.lower(),
         )
     except OSError:
         return []
 
     for child in entries[:limit]:
-        if child.is_dir():
-            out.append({
-                "name": child.name,
-                "id": None,
-                "updated_at": _mtime_iso(child),
-                "metadata": None,
-            })
-        else:
-            mime, _ = mimetypes.guess_type(child.name)
-            out.append({
-                "name": child.name,
-                "id": str(child.stat().st_ino),
-                "updated_at": _mtime_iso(child),
-                "metadata": {
-                    "size": child.stat().st_size,
-                    "mimetype": mime or "application/octet-stream",
-                },
-            })
+        try:
+            if child.is_dir():
+                out.append({
+                    "name": child.name,
+                    "id": None,
+                    "updated_at": _mtime_iso(child),
+                    "metadata": None,
+                })
+            else:
+                mime, _ = mimetypes.guess_type(child.name)
+                st = child.stat()
+                out.append({
+                    "name": child.name,
+                    "id": str(st.st_ino),
+                    "updated_at": _mtime_iso(child),
+                    "metadata": {
+                        "size": st.st_size,
+                        "mimetype": mime or "application/octet-stream",
+                    },
+                })
+        except FileNotFoundError:
+            continue  # deleted or renamed while we were listing
     return out
 
 
@@ -241,9 +249,12 @@ def _manifest_sync(user_id: UUID, prefix: str, limit: int) -> list[dict[str, Any
     out: list[dict[str, Any]] = []
     for p in base.rglob("*"):
         rel = p.relative_to(base).as_posix()
-        if any(part.startswith(".") for part in rel.split("/")) or not p.is_file():
+        if any(part.startswith(".") for part in rel.split("/")) or _TMP_NAME.search(rel) or not p.is_file():
             continue
-        st = p.stat()
+        try:
+            st = p.stat()
+        except FileNotFoundError:
+            continue
         out.append({"path": rel, "size": st.st_size, "mtime_ms": int(st.st_mtime * 1000)})
         if len(out) >= limit:
             break

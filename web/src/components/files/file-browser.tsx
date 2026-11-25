@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { useSearchParams } from "react-router";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   ChevronRight,
   File as FileIcon,
@@ -8,6 +9,7 @@ import {
   FolderPlus,
   FolderSync,
   FolderUp,
+  FilePlus2,
   Image as ImageIcon,
   Loader2,
   MoreHorizontal,
@@ -45,6 +47,7 @@ import {
 import { useOpenFiles } from "@/lib/open-files";
 import { eachLimited, fromDrop, fromInput, type PickedFile } from "@/lib/upload-tree";
 import { api } from "@/lib/api";
+import { PAPER_KINDS, type PaperKind } from "@/lib/paper";
 import {
   canRead,
   canRemember,
@@ -90,6 +93,7 @@ export function FileBrowser({
   const [syncing, setSyncing] = useState(false);
   const upload = useUploadFile();
   const createFolder = useCreateFolder();
+  const queryClient = useQueryClient();
   const deleteEntry = useDeleteEntry();
   const moveEntry = useMoveEntry();
   const linkFolder = useLinkFolder();
@@ -224,6 +228,23 @@ export function FileBrowser({
       toast.success(t("files.createdFolder", { name: name.trim() }));
     } catch (err) {
       toast.error(t("files.folderFailed", { msg: (err as Error).message || "—" }));
+    }
+  }
+
+  const [creatingSheet, setCreatingSheet] = useState(false);
+  /** New one-page sheet (a PDF) in this folder, opened right away to write on. */
+  async function onNewSheet(template: PaperKind) {
+    const name = window.prompt(t("files.newSheetPrompt", "Name of the new sheet:"), t("files.newSheetDefault", "Untitled sheet"));
+    if (name === null) return;
+    setCreatingSheet(true);
+    try {
+      const r = await api.post<{ path: string }>("/api/files/new-sheet", { folder: prefix, name, template });
+      await queryClient.invalidateQueries({ queryKey: ["files", "list"] });
+      setOpenPath(r.path);
+    } catch (err) {
+      toast.error(t("files.newSheetFailed", "Couldn't create the sheet — {{msg}}", { msg: (err as Error).message || "—" }));
+    } finally {
+      setCreatingSheet(false);
     }
   }
 
@@ -380,6 +401,26 @@ export function FileBrowser({
             )}
             {t("files.newFolder")}
           </button>
+          <Dropdown>
+            <DropdownTrigger asChild>
+              <button
+                type="button"
+                disabled={creatingSheet}
+                title={t("files.newSheetHint", "Create a new page to write on")}
+                className="touch-target inline-flex items-center gap-2 rounded-md border border-border/60 bg-surface-2 hover:bg-surface-2/80 px-3 text-sm font-medium disabled:opacity-50 transition-colors"
+              >
+                {creatingSheet ? <Loader2 className="h-4 w-4 animate-spin" /> : <FilePlus2 className="h-4 w-4" />}
+                {t("files.newSheet", "New sheet")}
+              </button>
+            </DropdownTrigger>
+            <DropdownContent align="end">
+              {PAPER_KINDS.map((p) => (
+                <DropdownItem key={p.kind} onSelect={() => void onNewSheet(p.kind)}>
+                  {p.label}
+                </DropdownItem>
+              ))}
+            </DropdownContent>
+          </Dropdown>
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}

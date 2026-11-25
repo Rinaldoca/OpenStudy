@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   Camera,
@@ -9,6 +9,10 @@ import {
   ImageDown,
   ImagePlus,
   LassoSelect,
+  LayoutGrid,
+  ChevronLeft,
+  ChevronRight,
+  Plus,
   Loader2,
   PenLine,
   TextCursor,
@@ -24,6 +28,11 @@ import type { PDFDocumentProxy } from "pdfjs-dist";
 import { API_BASE, api, apiFetch } from "@/lib/api";
 import { setOpenPage } from "@/lib/ai";
 import { cn } from "@/lib/cn";
+import {
+  addPoint, cancelPan, clearLive, endPan, movePan, paintLive, panActive, panning,
+  penActive, penTouched, prepareLive, startPan, stopGlide, strokeD, type LiveStroke,
+} from "@/lib/ink";
+import { PAPER_KINDS, drawPaper, layerPath, paperLayers, paperOf, type PaperKind } from "@/lib/paper";
 
 /* PDF viewer + notes (GoodNotes-style). pdf.js draws each page on a canvas
  * with a transparent text layer (selectable, for Ask AI); an SVG overlay on
@@ -48,14 +57,17 @@ const PEN_COLORS = [
   "#16a34a", "#0d9488", "#0284c7", "#2563eb", "#7c3aed", "#db2777", "#92400e",
 ];
 const HL_COLORS = ["#facc15", "#fb923c", "#4ade80", "#22d3ee", "#60a5fa", "#c084fc", "#f472b6"];
-const PEN_WIDTH = 1.8;
-const HL_WIDTH = 14;
+// Stroke widths in PDF points (the middle one is the default).
+const PEN_SIZES = [0.8, 1.8, 3, 4.5, 7];
+const HL_SIZES = [8, 14, 22, 32];
 const ERASE_RADIUS = 8;
 const pageNumber = (slot: string) => (/^p\d+$/.test(slot) ? Number(slot.slice(1)) : null);
 const round = (v: number) => Math.round(v * 10) / 10;
 const MIN_ZOOM = 0.4;
 const MAX_ZOOM = 5;
-const MAX_CANVAS_PIXELS = 16_000_000; // per page; keeps memory sane at high zoom
+// Per page; keeps memory sane at high zoom. Tablets get less: iPad Safari blanks
+// canvases (or reloads the tab) once they add up to a few hundred MB.
+const MAX_CANVAS_PIXELS = typeof navigator !== "undefined" && navigator.maxTouchPoints > 1 ? 8_000_000 : 16_000_000;
 
 /** `focused`: with several files open (viewer tabs, side by side), only the
  *  focused one reacts to paste, keyboard shortcuts and reports its page to Ask AI. */
@@ -87,10 +99,16 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
   const flushTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const defaultLayout = useRef<string[]>([]);
   const [saveState, setSaveState] = useState<"saved" | "saving" | "error">("saved");
+  const [loadFailed, setLoadFailed] = useState(false);
 
-  const [tool, setTool] = useState<Tool>("select");
+  // With an Apple Pencil, open ready to write.
+  const [tool, setTool] = useState<Tool>(() => (pencilOnly() ? "pen" : "select"));
   const [penColor, setPenColor] = useState(PEN_COLORS[0]);
   const [hlColor, setHlColor] = useState(HL_COLORS[0]);
+  const [penWidth, setPenWidth] = useState(PEN_SIZES[1]);
+  const [hlWidth, setHlWidth] = useState(HL_SIZES[1]);
+  const [paperMenu, setPaperMenu] = useState(false);
+  const [managing, setManaging] = useState(false);
   const currentSlot = useRef("p1");
   const fileInput = useRef<HTMLInputElement>(null);
 
@@ -127,36 +145,48 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
     base.current = null;
     pending.current = [];
     history.current = [];
-    api
-      .get<{ version: number; data: Notes }>("/api/notes", { path })
-      .then((r) => {
-        if (cancelled) return;
-        base.current = r.data;
-        version.current = r.version;
-        show(r.data);
-      })
-      .catch(() => {
-        if (cancelled) return;
-        show({ pages: {} });
-        setSaveState("error");
-      });
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    // Until the notes load there is nothing to draw on: writing on a blank
+    // stand-in would never be saved.
+    const load = () =>
+      api
+        .get<{ version: number; data: Notes }>("/api/notes", { path })
+        .then((r) => {
+          if (cancelled) return;
+          base.current = r.data;
+          version.current = r.version;
+          setLoadFailed(false);
+          show(r.data);
+        })
+        .catch(() => {
+          if (cancelled) return;
+          setLoadFailed(true);
+          retry = setTimeout(load, 3000);
+        });
+    void load();
     return () => {
       cancelled = true;
+      clearTimeout(retry);
     };
   }, [path, show]);
 
   const flushRef = useRef<() => Promise<void>>(async () => {});
-  const schedule = useCallback(() => {
-    clearTimeout(flushTimer.current);
-    flushTimer.current = setTimeout(() => void flushRef.current(), 400);
+  // Not a debounce: while writing, strokes follow each other too closely for a
+  // restarting timer to ever fire.
+  const schedule = useCallback((delay = 400) => {
+    flushTimer.current ??= setTimeout(() => {
+      flushTimer.current = undefined;
+      void flushRef.current();
+    }, delay);
   }, []);
   useEffect(() => {
     flushRef.current = async () => {
       if (inflight.current || !pending.current.length || !base.current) return;
       inflight.current = true;
       setSaveState("saving");
-      const sent = pending.current;
-      pending.current = [];
+      const sent = pending.current.slice(0, 500); // the server caps a request
+      pending.current = pending.current.slice(sent.length);
+      let ok = false;
       try {
         const r = await apiFetch<{ version: number; data?: Notes }>("/api/notes/ops", {
           method: "POST",
@@ -171,24 +201,42 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
           base.current = applyOps(base.current, sent);
         }
         setSaveState(pending.current.length ? "saving" : "saved");
+        ok = true;
       } catch {
         pending.current = [...sent, ...pending.current]; // retry with the next change / tick
         setSaveState("error");
       } finally {
         inflight.current = false;
-        if (pending.current.length) schedule();
+        if (pending.current.length) schedule(ok ? 400 : 3000);
       }
     };
   }, [path, show, schedule]);
   useEffect(() => () => void flushRef.current(), []); // send what's left when the viewer closes
+  useEffect(() => {
+    // Switching apps on the iPad may suspend the tab: save right away.
+    const onHide = () => document.hidden && void flushRef.current();
+    const onLeave = (e: BeforeUnloadEvent) => {
+      if (pending.current.length || inflight.current) e.preventDefault();
+    };
+    document.addEventListener("visibilitychange", onHide);
+    window.addEventListener("beforeunload", onLeave);
+    return () => {
+      document.removeEventListener("visibilitychange", onHide);
+      window.removeEventListener("beforeunload", onLeave);
+    };
+  }, []);
 
   // Poll for the other person's changes (every 3 s while visible and idle).
   useEffect(() => {
     const t = setInterval(async () => {
       if (document.hidden || inflight.current || pending.current.length || !base.current) return;
+      const el = scrollerRef.current; // a tab behind the active one doesn't need to poll
+      if (el && getComputedStyle(el).visibility === "hidden") return;
       try {
         const r = await api.get<{ version: number; data?: Notes }>("/api/notes", { path, since: version.current });
-        if (!r.data || r.version === version.current || inflight.current || pending.current.length) return;
+        // `<=`: a reply that was slow to arrive can be older than what I've since saved;
+        // applying it would make fresh strokes vanish.
+        if (!r.data || r.version <= version.current || inflight.current || pending.current.length) return;
         version.current = r.version;
         base.current = r.data;
         show(reuseUnchanged(r.data, notesRef.current));
@@ -200,13 +248,15 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
   }, [path, show]);
 
   const update = useCallback(
-    (fn: (n: Notes) => Notes) => {
+    (fn: (n: Notes) => Notes, mergeUndo = false) => {
       const prev = notesRef.current;
       if (!prev) return;
       const next = withIds(fn(prev));
       const ops = diffNotes(prev, next, defaultLayout.current);
       if (!ops.length) return;
-      history.current.push(diffNotes(next, prev, defaultLayout.current));
+      const revert = diffNotes(next, prev, defaultLayout.current);
+      if (mergeUndo && history.current.length) history.current.push([...revert, ...history.current.pop()!]);
+      else history.current.push(revert);
       if (history.current.length > 100) history.current.shift();
       pending.current.push(...ops);
       show(next);
@@ -242,16 +292,16 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
   const layout = notes ? layoutOf(notes) : [];
 
   const updatePage = useCallback(
-    (slot: string, fn: (p: PageNotes) => PageNotes) =>
-      update((n) => ({ ...n, pages: { ...n.pages, [slot]: fn(n.pages[slot] ?? {}) } })),
+    (slot: string, fn: (p: PageNotes) => PageNotes, mergeUndo?: boolean) =>
+      update((n) => ({ ...n, pages: { ...n.pages, [slot]: fn(n.pages[slot] ?? {}) } }), mergeUndo),
     [update]
   );
 
-  function addPage() {
-    const slot = `b:${Math.random().toString(36).slice(2, 8)}`;
+  function addPage(kind: PaperKind = "blank", after = currentSlot.current) {
+    const slot = `b:${Math.random().toString(36).slice(2, 8)}${kind === "blank" ? "" : `.${kind}`}`;
     update((n) => {
       const l = [...layoutOf(n)];
-      l.splice(l.indexOf(currentSlot.current) + 1, 0, slot);
+      l.splice(l.indexOf(after) + 1, 0, slot);
       return { ...n, layout: l };
     });
     setTimeout(() => scrollerRef.current?.querySelector(`[data-slot="${slot}"]`)?.scrollIntoView({ behavior: "smooth" }), 50);
@@ -259,9 +309,21 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
   function removePage(slot: string) {
     update((n) => {
       const pages = { ...n.pages };
-      delete pages[slot];
+      if (!pageNumber(slot)) delete pages[slot]; // a PDF page keeps its notes (undo / restore)
       return { ...n, layout: layoutOf(n).filter((s) => s !== slot), pages };
     });
+  }
+
+  function movePage(slot: string, to: number) {
+    update((n) => {
+      const l = layoutOf(n).filter((s) => s !== slot);
+      l.splice(Math.max(0, Math.min(l.length, to)), 0, slot);
+      return { ...n, layout: l };
+    });
+  }
+  function goToPage(slot: string) {
+    setManaging(false);
+    setTimeout(() => scrollerRef.current?.querySelector(`[data-slot="${slot}"]`)?.scrollIntoView(), 50);
   }
 
   /** Add an image to `slot` (default: the page in view), centred on `at` (default: upper middle), and select it. */
@@ -328,12 +390,16 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
     };
     let base = 1;
     type Gesture = Event & { scale: number; clientX: number; clientY: number };
+    let ignore = false;
     const onGestureStart = (e: Event) => {
       e.preventDefault();
+      ignore = penActive(); // the writing hand, not a pinch
+      if (!ignore) cancelPan(); // two fingers zoom; stop the one-finger scroll
       base = zoomRef.current;
     };
     const onGesture = (e: Event) => {
       e.preventDefault();
+      if (ignore || penActive()) return;
       const g = e as Gesture;
       zoomTo(base * g.scale, g.clientX, g.clientY);
     };
@@ -346,6 +412,60 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
       scroller.removeEventListener("gesturechange", onGesture);
     };
   }, [zoomTo, doc]);
+
+  // Blocking selection on the page alone isn't enough on iPadOS: a Pencil or palm
+  // there makes Safari select the nearest thing that allows it, up to the whole
+  // sheet. So while drawing, nothing on screen is selectable.
+  const inkMode = focused && tool !== "select";
+  useEffect(() => {
+    if (!inkMode) return;
+    const root = document.documentElement;
+    const visible = () => !!scrollerRef.current && getComputedStyle(scrollerRef.current).visibility !== "hidden";
+    const block = (e: Event) => {
+      const t = e.target instanceof Element ? e.target : (e.target as Node | null)?.parentElement;
+      if (visible() && !t?.closest("input, textarea, [contenteditable], .ai-md")) e.preventDefault();
+    };
+    const sync = () => {
+      const on = visible();
+      root.classList.toggle("pdf-inking", on);
+    };
+    window.getSelection()?.removeAllRanges();
+    sync();
+    const t = setInterval(sync, 500); // the viewer can be tucked away without unmounting
+    document.addEventListener("selectstart", block);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("selectstart", block);
+      root.classList.remove("pdf-inking");
+    };
+  }, [inkMode]);
+
+  // The Pencil never selects, whatever the tool: a finger is for that.
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    const control = (t: EventTarget | null) => !!(t as Element | null)?.closest?.("button, input, textarea, label");
+    const blockStylus = (e: TouchEvent) => {
+      const stylus = Array.from(e.changedTouches).some((t) => (t as Touch & { touchType?: string }).touchType === "stylus");
+      if (stylus && e.cancelable && !control(e.target)) e.preventDefault();
+    };
+    // Reaching for a page with the Pencil while "Select text" is on means writing.
+    const toPen = (e: PointerEvent) => {
+      const el = e.target as Element;
+      if (e.pointerType !== "pen" || control(el) || !el.closest("[data-slot]") || el.closest("image, foreignObject")) return;
+      notePencil();
+      window.getSelection()?.removeAllRanges();
+      setTool((t) => (t === "select" ? "pen" : t));
+    };
+    scroller.addEventListener("touchstart", blockStylus, { passive: false });
+    scroller.addEventListener("touchmove", blockStylus, { passive: false });
+    scroller.addEventListener("pointerdown", toPen);
+    return () => {
+      scroller.removeEventListener("touchstart", blockStylus);
+      scroller.removeEventListener("touchmove", blockStylus);
+      scroller.removeEventListener("pointerdown", toPen);
+    };
+  }, []);
 
   // Paste an image (screenshot, copied picture) onto the current page; Cmd/Ctrl+Z undo.
   useEffect(() => {
@@ -423,6 +543,7 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
   }
 
   const color = tool === "hl" ? hlColor : penColor;
+  const width = tool === "hl" ? hlWidth : penWidth;
   function pickColor(c: string) {
     if (tool === "hl") return setHlColor(c);
     setPenColor(c);
@@ -435,18 +556,19 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
 
   return (
     <div className="relative h-full">
-      <div ref={scrollerRef} className="h-full overflow-auto">
+      <div ref={scrollerRef} className="h-full overflow-auto" onWheel={stopGlide}>
         {failed && <p className="p-6 text-sm text-critical">Couldn't render this PDF.</p>}
         {!ready && !failed && (
-          <div className="py-10 flex justify-center">
+          <div className="py-10 flex flex-col items-center gap-2">
             <Loader2 className="h-5 w-5 animate-spin text-muted" />
+            {loadFailed && <p className="text-sm text-critical">Couldn't load your notes — retrying…</p>}
           </div>
         )}
         {ready && (
           // w-max + min-w-full: centred when narrower than the window, scrollable sideways when zoomed in.
           <div className="w-max min-w-full flex flex-col items-center gap-3 px-2 py-3 pb-24">
             {layout.map((slot) => (
-              <PdfPage
+              <MemoPdfPage
                 key={slot}
                 pdfjs={pdfjs}
                 doc={doc}
@@ -456,8 +578,9 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
                 notes={notes.pages[slot]}
                 tool={tool}
                 color={color}
+                width={width}
                 scroller={scrollerRef}
-                onChange={(fn) => updatePage(slot, fn)}
+                onChange={(fn, mergeUndo) => updatePage(slot, fn, mergeUndo)}
                 onRemove={pageNumber(slot) ? undefined : () => removePage(slot)}
                 active={active?.slot === slot ? active : null}
                 setActive={(i, editing) => setActive(i === null ? null : { slot, i, editing })}
@@ -468,6 +591,21 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
           </div>
         )}
       </div>
+
+      {ready && managing && (
+        <PageManager
+          doc={doc}
+          size={size}
+          layout={layout}
+          notes={notes}
+          current={currentSlot.current}
+          onMove={movePage}
+          onRemove={removePage}
+          onAdd={addPage}
+          onGo={goToPage}
+          onClose={() => setManaging(false)}
+        />
+      )}
 
       {ready && (
         <div className="absolute top-3 right-4 z-10 flex items-center gap-0.5 rounded-full border border-border/60 bg-surface/95 px-1 py-1 shadow-lg text-xs">
@@ -504,6 +642,52 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
                 active={!(tool === "hl" ? HL_COLORS : PEN_COLORS).includes(color)}
                 onChange={pickColor}
               />
+              {(tool === "pen" || tool === "hl") && (
+                <>
+                  <span className="mx-1 h-6 w-px self-center bg-border/60" />
+                  {(tool === "hl" ? HL_SIZES : PEN_SIZES).map((w) => (
+                    <button
+                      key={w}
+                      type="button"
+                      title={`${tool === "hl" ? "Marker" : "Pen"} size ${w}`}
+                      aria-label={`Size ${w}`}
+                      onClick={() => (tool === "hl" ? setHlWidth(w) : setPenWidth(w))}
+                      className={cn(
+                        "h-7 w-7 inline-flex items-center justify-center rounded-full",
+                        width === w ? "bg-fg/15 ring-1 ring-fg/40" : "hover:bg-surface-2"
+                      )}
+                    >
+                      <span
+                        className="block rounded-full"
+                        style={{
+                          background: color,
+                          width: Math.min(20, Math.max(3, tool === "hl" ? w * 0.6 : w * 2)),
+                          height: Math.min(20, Math.max(3, tool === "hl" ? w * 0.6 : w * 2)),
+                          boxShadow: "0 0 0 1px rgb(128 128 128 / 0.35)",
+                        }}
+                      />
+                    </button>
+                  ))}
+                </>
+              )}
+            </div>
+          )}
+          {paperMenu && (
+            <div className="flex flex-wrap justify-center gap-1 rounded-2xl border border-border/60 bg-surface px-2 py-1.5 shadow-lg">
+              {PAPER_KINDS.map((p) => (
+                <button
+                  key={p.kind}
+                  type="button"
+                  onClick={() => {
+                    addPage(p.kind);
+                    setPaperMenu(false);
+                  }}
+                  className="flex flex-col items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-muted hover:bg-surface-2 hover:text-fg"
+                >
+                  <PaperThumb kind={p.kind} />
+                  {p.label}
+                </button>
+              ))}
             </div>
           )}
           <div className="flex items-center gap-0.5 overflow-x-auto rounded-full border border-border/60 bg-surface px-1.5 py-1 shadow-lg">
@@ -514,8 +698,9 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
             <ToolButton label="Lasso: circle notes to move, recolour or delete them" active={tool === "lasso"} onClick={() => setTool("lasso")} icon={LassoSelect} />
             <ToolButton label="Text box" active={tool === "text"} onClick={() => setTool("text")} icon={Type} />
             <ToolButton label="Insert image (or paste one)" onClick={() => fileInput.current?.click()} icon={ImagePlus} />
-            <ToolButton label="Add blank page after this one" onClick={addPage} icon={FilePlus2} />
+            <ToolButton label="Add a page after this one (pick the paper)" active={paperMenu} onClick={() => setPaperMenu((v) => !v)} icon={FilePlus2} />
             <span className="mx-1 h-5 w-px bg-border/60" />
+            <ToolButton label="Manage pages" active={managing} onClick={() => setManaging((v) => !v)} icon={LayoutGrid} />
             <ToolButton label="Undo" onClick={undo} icon={Undo2} />
             <ToolButton label="Export PDF with notes" onClick={() => void exportPdf()} icon={Download} />
             <span
@@ -571,8 +756,200 @@ function ToolButton({
   );
 }
 
+/** Page overview (like GoodNotes "manage pages"): reorder by dragging or with the arrows, delete, insert, jump. */
+function PageManager({
+  doc,
+  size,
+  layout,
+  notes,
+  current,
+  onMove,
+  onRemove,
+  onAdd,
+  onGo,
+  onClose,
+}: {
+  doc: PDFDocumentProxy;
+  size: { w: number; h: number };
+  layout: string[];
+  notes: Notes;
+  current: string;
+  onMove: (slot: string, to: number) => void;
+  onRemove: (slot: string) => void;
+  onAdd: (kind: PaperKind, after: string) => void;
+  onGo: (slot: string) => void;
+  onClose: () => void;
+}) {
+  const [dragging, setDragging] = useState<string | null>(null);
+  const [over, setOver] = useState<number | null>(null);
+  const [addAfter, setAddAfter] = useState<string | null>(null);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      onClose();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [onClose]);
+  return (
+    <div className="absolute inset-0 z-20 flex flex-col bg-bg/95 backdrop-blur-sm" onPointerDown={(e) => e.stopPropagation()}>
+      <div className="flex items-center justify-between border-b border-border/60 px-4 py-2">
+        <span className="text-sm font-medium">Pages ({layout.length})</span>
+        <button type="button" onClick={onClose} className="rounded-full px-3 py-1 text-sm hover:bg-surface-2">
+          Done
+        </button>
+      </div>
+      <div className="grid flex-1 content-start gap-4 overflow-auto p-4" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(9.5rem, 1fr))" }}>
+        {layout.map((slot, i) => (
+          <div
+            key={slot}
+            draggable
+            onDragStart={() => setDragging(slot)}
+            onDragEnd={() => {
+              setDragging(null);
+              setOver(null);
+            }}
+            onDragOver={(e) => {
+              if (!dragging) return;
+              e.preventDefault();
+              setOver(i);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              if (dragging && dragging !== slot) onMove(dragging, i);
+              setDragging(null);
+              setOver(null);
+            }}
+            className={cn("group relative flex flex-col items-center gap-1", dragging === slot && "opacity-40")}
+          >
+            {over === i && dragging !== slot && <span className="absolute -left-2.5 top-0 h-full w-1 rounded bg-info" />}
+            <button
+              type="button"
+              onClick={() => onGo(slot)}
+              className={cn("rounded-sm", slot === current && "ring-2 ring-info ring-offset-2 ring-offset-bg")}
+              title="Go to this page"
+            >
+              <PageThumb doc={doc} slot={slot} size={size} notes={notes.pages[slot]} />
+            </button>
+            <div className="flex w-full items-center justify-between text-xs text-muted">
+              <button type="button" title="Move earlier" disabled={i === 0} onClick={() => onMove(slot, i - 1)} className="rounded-full p-1 hover:bg-surface-2 disabled:opacity-30">
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+              <span className="tabular-nums">{i + 1}</span>
+              <button type="button" title="Move later" disabled={i === layout.length - 1} onClick={() => onMove(slot, i + 1)} className="rounded-full p-1 hover:bg-surface-2 disabled:opacity-30">
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="absolute right-1 top-1 flex gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
+              <button
+                type="button"
+                title="Insert a page after this one"
+                aria-label="Insert page after"
+                onClick={() => setAddAfter(addAfter === slot ? null : slot)}
+                className="h-7 w-7 inline-flex items-center justify-center rounded-full bg-surface shadow ring-1 ring-border/60 hover:bg-surface-2"
+              >
+                <Plus className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                title="Delete this page"
+                aria-label="Delete page"
+                disabled={layout.length <= 1}
+                onClick={() => {
+                  if (!pageNumber(slot) || window.confirm("Remove this page from the document? The original file is not changed.")) onRemove(slot);
+                }}
+                className="h-7 w-7 inline-flex items-center justify-center rounded-full bg-surface text-critical shadow ring-1 ring-border/60 hover:bg-surface-2 disabled:opacity-30"
+              >
+                <Trash2 className="h-4 w-4" />
+              </button>
+            </div>
+            {addAfter === slot && (
+              <div className="absolute left-0 right-0 top-9 z-10 flex flex-wrap justify-center gap-1 rounded-xl border border-border/60 bg-surface p-1.5 shadow-lg">
+                {PAPER_KINDS.map((p) => (
+                  <button
+                    key={p.kind}
+                    type="button"
+                    onClick={() => {
+                      onAdd(p.kind, slot);
+                      setAddAfter(null);
+                    }}
+                    className="flex flex-col items-center gap-0.5 rounded-lg px-1.5 py-1 text-[10px] text-muted hover:bg-surface-2 hover:text-fg"
+                  >
+                    <PaperThumb kind={p.kind} />
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** One page's thumbnail: the PDF page (or its paper) with the notes drawn on top. */
+function PageThumb({ doc, slot, size, notes }: { doc: PDFDocumentProxy; slot: string; size: { w: number; h: number }; notes?: PageNotes }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const n = pageNumber(slot);
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const canvas = ref.current;
+      if (!canvas) return;
+      let [w, h] = [size.w, size.h];
+      let page: Awaited<ReturnType<PDFDocumentProxy["getPage"]>> | undefined;
+      if (n) {
+        page = await doc.getPage(n);
+        const v1 = page.getViewport({ scale: 1 });
+        [w, h] = [v1.width, v1.height];
+      }
+      const k = (152 * Math.min(2, window.devicePixelRatio || 1)) / w;
+      const off = document.createElement("canvas");
+      off.width = Math.round(w * k);
+      off.height = Math.round(h * k);
+      const g = off.getContext("2d")!;
+      g.fillStyle = "#fff";
+      g.fillRect(0, 0, off.width, off.height);
+      if (page) await page.render({ canvas: off, viewport: page.getViewport({ scale: k }) }).promise;
+      g.setTransform(k, 0, 0, k, 0, 0);
+      if (!n) drawPaper(g, paperOf(slot), w, h);
+      await drawNotes(g, notes);
+      if (cancelled) return;
+      canvas.width = off.width;
+      canvas.height = off.height;
+      canvas.getContext("2d")!.drawImage(off, 0, 0);
+    })().catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [doc, slot, n, size.w, size.h, notes]);
+  return <canvas ref={ref} className="block w-[9.5rem] max-w-full bg-white shadow ring-1 ring-black/10" style={{ aspectRatio: `${size.w} / ${size.h}` }} />;
+}
+
+/** Tiny preview of a paper template for the page-type picker. */
+function PaperThumb({ kind }: { kind: PaperKind }) {
+  const [w, h] = [595, 842];
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} className="h-12 w-9 rounded-sm bg-white shadow ring-1 ring-black/10">
+      {paperLayers(kind, w, h).map((l, i) => (
+        <path key={i} d={layerPath(l)} stroke={l.color} strokeWidth={l.width * 3} strokeLinecap={l.round ? "round" : "butt"} fill="none" />
+      ))}
+    </svg>
+  );
+}
+
 type Corner = "nw" | "ne" | "sw" | "se";
 type Drag = { i: number; mode: "move" | Corner; x0: number; y0: number; dx: number; dy: number };
+
+/** Re-render a page only when what it shows changes, not on every scroll or sync
+ *  of another page. The callbacks are left out: they only close over `slot` and
+ *  stable functions. */
+const MemoPdfPage = memo(PdfPage, (a, b) =>
+  (["pdfjs", "doc", "slot", "scale", "size", "notes", "tool", "color", "width", "active"] as const).every((k) => a[k] === b[k]) &&
+  !a.onRemove === !b.onRemove
+);
 
 /** One page: canvas + text layer (original pages) or blank paper, plus the notes overlay. */
 function PdfPage({
@@ -584,6 +961,7 @@ function PdfPage({
   notes,
   tool,
   color,
+  width: penW,
   scroller,
   onChange,
   onRemove,
@@ -600,8 +978,9 @@ function PdfPage({
   notes?: PageNotes;
   tool: Tool;
   color: string;
+  width: number;
   scroller: React.RefObject<HTMLDivElement | null>;
-  onChange: (fn: (p: PageNotes) => PageNotes) => void;
+  onChange: (fn: (p: PageNotes) => PageNotes, mergeUndo?: boolean) => void;
   onRemove?: () => void;
   active: Active;
   setActive: (i: number | null, editing?: boolean) => void;
@@ -622,11 +1001,11 @@ function PdfPage({
     return () => clearTimeout(t);
   }, [scale]);
   const [pageSize, setPageSize] = useState(size);
-  const [draft, setDraft] = useState<number[] | null>(null);
+  const liveRef = useRef<HTMLCanvasElement>(null);
+  const stroke = useRef<LiveStroke | null>(null); // the one being written
   const [drag, setDrag] = useState<Drag | null>(null);
   const [boxDraft, setBoxDraft] = useState<number[] | null>(null); // text box being dragged out
-  const erasing = useRef(false);
-  const pan = useRef<{ id: number; x: number; y: number } | null>(null); // a finger scrolling (pencil-only mode)
+  const erasing = useRef<{ id: number; last: number[]; erased: boolean } | null>(null);
   // Lasso: the loop being drawn, the selected strokes/items (by identity, so an
   // undo that swaps them out simply empties the selection), and a pending move.
   const [lasso, setLasso] = useState<number[] | null>(null);
@@ -643,13 +1022,21 @@ function PdfPage({
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const io = new IntersectionObserver(([e]) => e.isIntersecting && setVisible(true), {
+    // Pages far out of view give their canvases back (see MAX_CANVAS_PIXELS).
+    const io = new IntersectionObserver((es) => setVisible(es[es.length - 1].isIntersecting), {
       root: scroller.current,
-      rootMargin: "800px 0px",
+      rootMargin: "1200px 0px",
     });
     io.observe(el);
     return () => io.disconnect();
   }, [scroller]);
+
+  useEffect(() => {
+    if (visible) return;
+    freeCanvases(canvasHolder.current);
+    canvasHolder.current?.replaceChildren();
+    if (liveRef.current && !stroke.current) liveRef.current.width = liveRef.current.height = 0;
+  }, [visible]);
 
   useEffect(() => {
     if (!visible || !n) return;
@@ -671,6 +1058,7 @@ function PdfPage({
       task = page.render({ canvas, viewport, transform: dpr === 1 ? undefined : [dpr, 0, 0, dpr, 0, 0] });
       await task.promise;
       if (cancelled || !textRef.current || !canvasHolder.current) return;
+      freeCanvases(canvasHolder.current);
       canvasHolder.current.replaceChildren(canvas);
       textRef.current.replaceChildren();
       await new pdfjs.TextLayer({ textContentSource: page.streamTextContent(), container: textRef.current, viewport }).render();
@@ -686,10 +1074,13 @@ function PdfPage({
     return [round((e.clientX - r.left) / scale), round((e.clientY - r.top) / scale)];
   };
 
-  function eraseAt([x, y]: number[]) {
+  function eraseAt([x0, y0]: number[], [x1, y1]: number[]) {
+    // A quick swipe leaves gaps between events: test points all along the way.
+    const steps = Math.max(1, Math.ceil(Math.hypot(x1 - x0, y1 - y0) / (ERASE_RADIUS / 2)));
+    const probes = Array.from({ length: steps + 1 }, (_, i) => [x0 + ((x1 - x0) * i) / steps, y0 + ((y1 - y0) * i) / steps]);
     const r2 = ERASE_RADIUS * ERASE_RADIUS;
     // Distance to each segment, not just the sampled points: fast strokes are sparse.
-    const hitStroke = (s: Stroke) => {
+    const touches = (s: Stroke, [x, y]: number[]) => {
       const reach = r2 + (s.w / 2) ** 2;
       for (let i = 0; i < s.pts.length - 1; i += 2) {
         const [ax, ay] = [s.pts[i], s.pts[i + 1]];
@@ -700,26 +1091,38 @@ function PdfPage({
       }
       return false;
     };
+    const hitStroke = (s: Stroke) => probes.some((p) => touches(s, p));
     // Ink only: rubbing out writing on a pasted image must not delete the image.
     // Images and text boxes are removed by selecting them (Delete key / trash button).
     if (notes?.strokes?.some(hitStroke)) {
-      onChange((p) => ({ ...p, strokes: (p.strokes ?? []).filter((s) => !hitStroke(s)) }));
+      // One swipe = one undo step.
+      onChange((p) => ({ ...p, strokes: (p.strokes ?? []).filter((s) => !hitStroke(s)) }), erasing.current?.erased);
+      if (erasing.current) erasing.current.erased = true;
     }
   }
 
   function onPointerDown(e: React.PointerEvent<SVGSVGElement>) {
-    if (e.pointerType === "pen") notePencil();
-    else if (e.pointerType === "touch" && pencilOnly()) {
-      // Apple Pencil draws; a finger scrolls (two fingers still pinch-zoom).
-      if (!pan.current) {
-        svgRef.current!.setPointerCapture(e.pointerId);
-        pan.current = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    if (e.pointerType === "pen") {
+      notePencil();
+      penTouched();
+      cancelPan(true); // the hand that landed just before the tip was not scrolling
+      if (stroke.current?.touch) dropStroke(); // …nor drawing
+    } else if (e.pointerType === "touch") {
+      if (penActive()) return; // palm
+      if (pencilOnly()) {
+        // Apple Pencil draws; a finger scrolls (two fingers still pinch-zoom).
+        if (!panActive() && scroller.current) {
+          capture(e);
+          startPan(scroller.current, e.pointerId, e.clientX, e.clientY);
+        }
+        return;
       }
-      return;
-    }
+    } else if (e.button !== 0) return;
+    stopGlide();
+    window.getSelection()?.removeAllRanges();
     const pt = toPt(e);
     if (tool === "lasso") {
-      svgRef.current!.setPointerCapture(e.pointerId);
+      capture(e);
       const b = selBox;
       if (b && pt[0] >= b.x - 6 && pt[0] <= b.x + b.w + 6 && pt[1] >= b.y - 6 && pt[1] <= b.y + b.h + 6) {
         setMoveSel({ x0: pt[0], y0: pt[1], dx: 0, dy: 0 }); // drag the selection
@@ -729,48 +1132,88 @@ function PdfPage({
         setLasso(pt);
       }
     } else if (tool === "pen" || tool === "hl") {
-      svgRef.current!.setPointerCapture(e.pointerId);
-      setDraft(pt);
+      if (stroke.current) {
+        if (e.pointerType === "touch") return; // a second finger
+        finishStroke(); // its pointerup never arrived
+      }
+      capture(e);
+      const live: LiveStroke = { id: e.pointerId, touch: e.pointerType === "touch", hl: tool === "hl", c: color, w: penW, pts: pt, drawn: 0 };
+      stroke.current = live;
+      if (liveRef.current) {
+        prepareLive(liveRef.current, w, h, scale, live);
+        paintLive(liveRef.current, live);
+      }
     } else if (tool === "eraser") {
-      svgRef.current!.setPointerCapture(e.pointerId);
-      erasing.current = true;
-      eraseAt(pt);
+      capture(e);
+      erasing.current = { id: e.pointerId, last: pt, erased: false };
+      eraseAt(pt, pt);
     } else if (tool === "text") {
       // Drag out a text box (or click for a default-sized one); typing starts right away.
-      svgRef.current!.setPointerCapture(e.pointerId);
+      capture(e);
       setActive(null);
       setBoxDraft([pt[0], pt[1], pt[0], pt[1]]);
     }
   }
+  function extendStroke(e: React.PointerEvent<SVGSVGElement>) {
+    const live = stroke.current!;
+    const r = svgRef.current!.getBoundingClientRect();
+    const evs = e.nativeEvent.getCoalescedEvents?.() ?? [];
+    let added = false;
+    for (const ev of evs.length ? evs : [e.nativeEvent]) {
+      // Samples closer than half a screen pixel add weight, not detail.
+      added = addPoint(live.pts, round((ev.clientX - r.left) / scale), round((ev.clientY - r.top) / scale), 0.5 / scale) || added;
+    }
+    if (added && liveRef.current) paintLive(liveRef.current, live);
+  }
   function onPointerMove(e: React.PointerEvent<SVGSVGElement>) {
-    if (pan.current) {
-      if (e.pointerId !== pan.current.id) return;
-      scroller.current?.scrollBy(pan.current.x - e.clientX, pan.current.y - e.clientY);
-      pan.current = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    if (e.pointerType === "pen" && e.buttons) penTouched();
+    if (panning(e.pointerId)) return movePan(e.pointerId, e.clientX, e.clientY);
+    if (stroke.current) {
+      if (e.pointerId === stroke.current.id) extendStroke(e);
       return;
     }
-    if (e.pointerType === "touch" && pencilOnly()) return; // a second finger while drawing
+    if (e.pointerType === "touch" && (pencilOnly() || penActive())) return;
     if (boxDraft) {
       const [x, y] = toPt(e);
       setBoxDraft([boxDraft[0], boxDraft[1], x, y]);
     } else if (lasso) {
-      setLasso((l) => (l ? [...l, ...toPt(e)] : l));
+      const pt = toPt(e);
+      setLasso((l) => (l ? [...l, ...pt] : l));
     } else if (moveSel) {
       const [x, y] = toPt(e);
       setMoveSel({ ...moveSel, dx: x - moveSel.x0, dy: y - moveSel.y0 });
-    } else if (draft) {
-      const evs = e.nativeEvent.getCoalescedEvents?.() ?? [e.nativeEvent];
-      setDraft((d) => (d ? [...d, ...evs.flatMap((ev) => toPt(ev))] : d));
-    } else if (erasing.current) {
-      eraseAt(toPt(e));
+    } else if (erasing.current?.id === e.pointerId) {
+      const pt = toPt(e);
+      eraseAt(erasing.current.last, pt);
+      erasing.current.last = pt;
     }
   }
-  function onPointerUp(e?: React.PointerEvent<SVGSVGElement>) {
-    if (pan.current) {
-      if (!e || e.pointerId === pan.current.id) pan.current = null;
+  function dropStroke() {
+    stroke.current = null;
+    clearLive(liveRef.current);
+  }
+  function finishStroke() {
+    const live = stroke.current;
+    if (!live) return;
+    stroke.current = null;
+    const done: Stroke = { c: live.c, w: live.w, pts: live.pts };
+    if (live.hl) done.hl = true;
+    onChange((p) => ({ ...p, strokes: [...(p.strokes ?? []), done] }));
+  }
+  // The live canvas is wiped in the same frame the saved stroke appears.
+  useLayoutEffect(() => {
+    if (!stroke.current) clearLive(liveRef.current);
+  }, [notes?.strokes]);
+
+  function onPointerUp(e: React.PointerEvent<SVGSVGElement>) {
+    if (e.pointerType === "pen") penTouched();
+    if (panning(e.pointerId)) return endPan(e.pointerId);
+    if (stroke.current) {
+      if (e.pointerId === stroke.current.id) finishStroke();
       return;
     }
-    erasing.current = false;
+    if (e.pointerType === "touch" && (pencilOnly() || penActive())) return;
+    if (erasing.current?.id === e.pointerId) erasing.current = null;
     if (boxDraft) {
       const [x0, y0, x1, y1] = boxDraft;
       setBoxDraft(null);
@@ -809,12 +1252,22 @@ function PdfPage({
       if (Math.abs(dx) + Math.abs(dy) >= 1) editSelection((st) => ({ ...st, pts: st.pts.map((v, i) => round(v + (i % 2 ? dy : dx))) }), (it) => ({ ...it, x: round(it.x + dx), y: round(it.y + dy) }));
       return;
     }
-    if (!draft) return;
-    const stroke: Stroke = { c: color, w: tool === "hl" ? HL_WIDTH : PEN_WIDTH, pts: draft };
-    if (tool === "hl") stroke.hl = true;
-    onChange((p) => ({ ...p, strokes: [...(p.strokes ?? []), stroke] }));
-    setDraft(null);
   }
+
+  // iPadOS: without this Scribble can swallow quick Pencil strokes, and a double
+  // tap or long press brings up text selection. Must be a non-passive listener.
+  const inking = tool === "pen" || tool === "hl" || tool === "eraser" || tool === "lasso";
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg || !inking) return;
+    const block = (e: TouchEvent) => e.cancelable && e.preventDefault();
+    svg.addEventListener("touchstart", block, { passive: false });
+    svg.addEventListener("touchmove", block, { passive: false });
+    return () => {
+      svg.removeEventListener("touchstart", block);
+      svg.removeEventListener("touchmove", block);
+    };
+  }, [inking]);
 
   /** Replace the selected strokes/items (move, recolour) and keep them selected; null deletes. */
   function editSelection(fs: (s: Stroke) => Stroke | null, fi: (it: Item) => Item | null) {
@@ -869,6 +1322,9 @@ function PdfPage({
       const page = await doc.getPage(n);
       const viewport = page.getViewport({ scale: k, offsetX: -r.x * k, offsetY: -r.y * k });
       await page.render({ canvas, viewport }).promise;
+    } else {
+      g.setTransform(k, 0, 0, k, -r.x * k, -r.y * k);
+      drawPaper(g, paperOf(slot), size.w, size.h);
     }
     g.setTransform(k, 0, 0, k, -r.x * k, -r.y * k); // draw notes in page points
     await drawNotes(g, notes);
@@ -959,6 +1415,13 @@ function PdfPage({
           <div ref={textRef} className="textLayer" />
         </>
       )}
+      {!n && paperOf(slot) !== "blank" && (
+        <svg viewBox={`0 0 ${w} ${h}`} className="absolute inset-0 h-full w-full pointer-events-none" aria-hidden>
+          {paperLayers(paperOf(slot), w, h).map((l, i) => (
+            <path key={i} d={layerPath(l)} stroke={l.color} strokeWidth={l.width} strokeLinecap={l.round ? "round" : "butt"} fill="none" />
+          ))}
+        </svg>
+      )}
       <svg
         ref={svgRef}
         viewBox={`0 0 ${w} ${h}`}
@@ -993,11 +1456,10 @@ function PdfPage({
           />
         ))}
         {(notes?.strokes ?? []).map((s, i) => (
-          <g key={i} transform={moveSel && picked.has(s) ? `translate(${moveSel.dx} ${moveSel.dy})` : undefined}>
+          <g key={s.id ?? i} transform={moveSel && picked.has(s) ? `translate(${moveSel.dx} ${moveSel.dy})` : undefined}>
             <StrokePath s={s} />
           </g>
         ))}
-        {draft && <StrokePath s={{ c: color, w: tool === "hl" ? HL_WIDTH : PEN_WIDTH, hl: tool === "hl", pts: draft }} />}
         {boxDraft && (
           <rect
             x={Math.min(boxDraft[0], boxDraft[2])}
@@ -1030,6 +1492,8 @@ function PdfPage({
           />
         )}
       </svg>
+      {/* The stroke being written (lib/ink.ts paints it directly). */}
+      <canvas ref={liveRef} width={0} height={0} aria-hidden className="absolute inset-0 h-full w-full pointer-events-none" style={{ zIndex: 3 }} />
       {area && !moveSel && (
         // Actions for the lasso: screenshot the area; for picked notes also recolour / delete.
         <div
@@ -1125,8 +1589,8 @@ function PdfPage({
       {onRemove && (
         <button
           type="button"
-          title="Remove this blank page"
-          aria-label="Remove this blank page"
+          title="Remove this page"
+          aria-label="Remove this page"
           onClick={onRemove}
           className="absolute right-2 top-2 z-10 hidden group-hover:inline-flex h-7 w-7 items-center justify-center rounded-full bg-gray-200 text-gray-700 hover:bg-gray-300"
         >
@@ -1269,11 +1733,12 @@ function CustomColor({
   );
 }
 
-function StrokePath({ s }: { s: Stroke }) {
-  const pts = s.pts.length === 2 ? [...s.pts, ...s.pts] : s.pts; // a tap draws a dot
+// Memoised: a stroke object never changes (an edit makes a new one), so writing
+// the next one doesn't recompute all the others.
+const StrokePath = memo(function StrokePath({ s }: { s: Stroke }) {
   return (
-    <polyline
-      points={pts.join(" ")}
+    <path
+      d={strokeD(s.pts)}
       fill="none"
       stroke={s.c}
       strokeWidth={s.w}
@@ -1283,6 +1748,20 @@ function StrokePath({ s }: { s: Stroke }) {
       style={s.hl ? { mixBlendMode: "multiply" } : undefined}
     />
   );
+});
+
+/** Capture keeps a drag going outside the page. It throws if the pointer is already gone. */
+function capture(e: React.PointerEvent) {
+  try {
+    e.currentTarget.setPointerCapture(e.pointerId);
+  } catch {
+    /* the stroke still works, it just ends at the page edge */
+  }
+}
+
+/** Release canvas memory now rather than whenever it gets garbage-collected. */
+function freeCanvases(el: HTMLElement | null) {
+  el?.querySelectorAll("canvas").forEach((c) => (c.width = c.height = 0));
 }
 
 const mapRound = (b: { x: number; y: number; w: number; h: number }) => ({ x: round(b.x), y: round(b.y), w: round(b.w), h: round(b.h) });
@@ -1466,11 +1945,7 @@ function saveBlob(blob: Blob, name: string) {
 /** Draw a page's notes on a 2D canvas (already transformed to page points) — the screenshot's overlay. */
 async function drawNotes(g: CanvasRenderingContext2D, notes?: PageNotes) {
   for (const s of notes?.strokes ?? []) {
-    const pts = s.pts.length === 2 ? [...s.pts, ...s.pts] : s.pts;
     g.save();
-    g.beginPath();
-    g.moveTo(pts[0], pts[1]);
-    for (let i = 2; i < pts.length - 1; i += 2) g.lineTo(pts[i], pts[i + 1]);
     g.strokeStyle = s.c;
     g.lineWidth = s.w;
     g.lineCap = "round";
@@ -1479,7 +1954,7 @@ async function drawNotes(g: CanvasRenderingContext2D, notes?: PageNotes) {
       g.globalAlpha = 0.35;
       g.globalCompositeOperation = "multiply";
     }
-    g.stroke();
+    g.stroke(new Path2D(strokeD(s.pts)));
     g.restore();
   }
   for (const it of notes?.items ?? []) {

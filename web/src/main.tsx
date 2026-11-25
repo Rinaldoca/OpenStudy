@@ -8,6 +8,9 @@ import "./styles/swiss.css";
 import App from "./App";
 import { applyTheme } from "./lib/themes";
 import "./lib/i18n";
+import { watchForNewVersion } from "./lib/new-version";
+
+watchForNewVersion();
 
 // Apply the last-seen theme before React mounts so the first paint matches
 // the user's choice. Without this you'd see Editorial for ~200ms while the

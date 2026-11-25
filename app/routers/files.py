@@ -202,6 +202,41 @@ async def create_folder(body: dict[str, Any] = Body(...), user: User = Depends(r
     return {"folder": key, "placeholder": placeholder}
 
 
+@router.post("/new-sheet")
+async def new_sheet(body: dict[str, Any] = Body(...), user: User = Depends(require_user)) -> dict[str, Any]:
+    """Create a fresh one-page PDF sheet (blank, lined, grid, …) to write on in
+    the viewer. Body: `{folder, name, template}`. Never overwrites: a taken
+    name gets " 2", " 3", … Returns `{path}`."""
+    import re
+
+    from ..services import paper
+
+    template = body.get("template") or "blank"
+    if template not in paper.KINDS:
+        raise HTTPException(400, "unknown template")
+    folder = (body.get("folder") or "").strip().strip("/")
+    if ".." in folder.split("/"):
+        raise HTTPException(400, "invalid folder")
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", str(body.get("name") or "")).strip()
+    name = re.sub(r"\.pdf$", "", name, flags=re.IGNORECASE).strip(" .")[:80] or "Untitled sheet"
+    data = await asyncio.to_thread(paper.new_sheet, template)
+    key = ""
+    for n in range(1, 200):
+        stem = name if n == 1 else f"{name} {n}"
+        key = _sanitize_path(f"{folder}/{stem}.pdf" if folder else f"{stem}.pdf")
+        if not key:
+            raise HTTPException(400, "name empty after sanitisation")
+        if not await intent.stat(user.id, key):
+            break
+    else:
+        raise HTTPException(409, "too many sheets with this name")
+    try:
+        await intent.upload(user.id, key, data, content_type="application/pdf")
+    except Exception as exc:
+        raise HTTPException(500, f"failed to create sheet: {exc}") from exc
+    return {"path": key}
+
+
 @router.post("/move")
 async def move(body: dict[str, Any] = Body(...), user: User = Depends(require_user)) -> dict[str, Any]:
     """Rename or move a file or folder within `STUDY_ROOT`.

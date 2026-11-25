@@ -362,6 +362,19 @@
 .textLayer .markedContent { display: contents; }
 .textLayer ::selection { background: rgb(0 90 255 / 0.3); color: transparent; }
 .textLayer br::selection { background: transparent; }
+/* Set on <html> while a drawing tool is in use (pdf-view.tsx): a Pencil or a
+   resting hand must not select anything or open the iPad's callout menu.
+   Typing fields and Ask AI's answers stay selectable. */
+.pdf-inking body,
+.pdf-inking body * {
+  -webkit-user-select: none !important;
+  user-select: none !important;
+  -webkit-touch-callout: none !important;
+}
+.pdf-inking body :is(input, textarea, [contenteditable], .ai-md, .ai-md *) {
+  -webkit-user-select: text !important;
+  user-select: text !important;
+}
 
 /* === Ask AI answers (components/ai/markdown.tsx) === */
 .ai-md { font-size: 15px; line-height: 1.65; overflow-wrap: anywhere; }

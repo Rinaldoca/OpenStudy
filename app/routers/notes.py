@@ -33,6 +33,7 @@ from fastapi.responses import Response
 from .. import db
 from ..auth import require_user, User
 from ..intents import files as files_intent
+from ..services import paper
 from ..services import storage as storage_svc
 
 router = APIRouter(prefix="/notes", tags=["notes"], dependencies=[Depends(require_user)])
@@ -118,9 +119,14 @@ async def _load(key: str, user: User, path: str) -> dict:
 @router.get("")
 async def get_notes(path: str = Query(...), since: int | None = Query(default=None), user: User = Depends(require_user)) -> dict:
     p = _key(path)
-    row = await _load(_doc_key(user, p), user, p)
-    if since is not None and since == row["version"]:
-        return {"version": row["version"]}  # unchanged: skip resending (images can be big)
+    key = _doc_key(user, p)
+    if since is not None:
+        # Polled every few seconds: don't read the whole document (images can be
+        # big) just to find that nothing changed.
+        head = await db.fetchrow("SELECT version FROM pdf_shared_notes WHERE doc_key = %s", key)
+        if head and head["version"] == since:
+            return {"version": since}
+    row = await _load(key, user, p)
     return {"version": row["version"], "data": row["data"]}
 
 
@@ -172,6 +178,7 @@ def flatten(pdf: bytes, data: dict) -> bytes:
             page = out[-1]
         else:
             page = out.new_page(width=first.width, height=first.height)
+            paper.draw(page, paper.paper_of(slot))
         notes = pages.get(slot) or {}
         for s in notes.get("strokes") or []:
             pts = s.get("pts") or []
