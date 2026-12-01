@@ -6,6 +6,19 @@ versions follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added — PDF notes: shapes and a partial eraser
+
+- **Shapes tool**: line, arrow, rectangle, ellipse, triangle, dragged out with
+  the pen colour and size (Shift: square, circle, 45° steps).
+- **Hold to snap**: holding the pen still for about half a second at the end of
+  a stroke turns it into a clean line, box, triangle, polygon, circle or
+  ellipse (a line keeps following the pen until it's lifted). Handwriting is
+  left alone. Shapes are ordinary strokes with `sh: true` (straight segments),
+  so erasing, lasso, sync and export work unchanged.
+- **Eraser options**: *Whole line* (as before) or *Partial* (rubs out only what
+  it passes over, splitting the line), in three sizes, with a ring showing
+  where it erases.
+
 ### Added — Ask AI panel: reading, diagrams, controls
 
 - **Text size** (A− / A+, Ctrl/⌘ + − 0, Ctrl+scroll over the chat; remembered)

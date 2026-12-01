@@ -12,11 +12,17 @@ import {
   LayoutGrid,
   ChevronLeft,
   ChevronRight,
+  Circle,
+  Minus,
+  MoveUpRight,
   Plus,
   Loader2,
   PenLine,
+  Shapes,
+  Square,
   TextCursor,
   Trash2,
+  Triangle,
   Type,
   Undo2,
   X,
@@ -30,7 +36,8 @@ import { GOTO_PAGE_EVENT, setOpenPage, takePendingPage } from "@/lib/ai";
 import { cn } from "@/lib/cn";
 import {
   addPoint, cancelPan, clearLive, endPan, movePan, paintLive, panActive, panning,
-  penActive, penTouched, prepareLive, startPan, stopGlide, strokeD, type LiveStroke,
+  penActive, penTouched, polyD, prepareLive, recognizeShape, shapePts, startPan, stopGlide, strokeD,
+  type LiveStroke, type ShapeKind,
 } from "@/lib/ink";
 import { PAPER_KINDS, drawPaper, layerPath, paperLayers, paperOf, type PaperKind } from "@/lib/paper";
 
@@ -41,7 +48,8 @@ import { PAPER_KINDS, drawPaper, layerPath, paperLayers, paperOf, type PaperKind
  * Coordinates are PDF points, origin top-left — see app/routers/notes.py. */
 
 type PdfJs = typeof import("pdfjs-dist");
-type Stroke = { id?: string; c: string; w: number; hl?: boolean; pts: number[] };
+// sh: a shape: its points are joined by straight lines instead of a smooth curve.
+type Stroke = { id?: string; c: string; w: number; hl?: boolean; sh?: boolean; pts: number[] };
 type Item =
   | { id?: string; t: "img"; src: string; x: number; y: number; w: number; h: number }
   // w/h: the text box (wraps at w). Notes saved before boxes existed have neither.
@@ -49,7 +57,7 @@ type Item =
 type Active = { slot: string; i: number; editing?: boolean } | null;
 type PageNotes = { strokes?: Stroke[]; items?: Item[] };
 type Notes = { layout?: string[]; pages: Record<string, PageNotes> };
-type Tool = "select" | "pen" | "hl" | "eraser" | "text" | "lasso";
+type Tool = "select" | "pen" | "hl" | "shape" | "eraser" | "text" | "lasso";
 
 // prettier-ignore
 const PEN_COLORS = [
@@ -60,7 +68,17 @@ const HL_COLORS = ["#facc15", "#fb923c", "#4ade80", "#22d3ee", "#60a5fa", "#c084
 // Stroke widths in PDF points (the middle one is the default).
 const PEN_SIZES = [0.8, 1.8, 3, 4.5, 7];
 const HL_SIZES = [8, 14, 22, 32];
-const ERASE_RADIUS = 8;
+// Eraser radius in PDF points (the middle one is the default).
+const ERASER_SIZES = [4, 8, 16];
+// Holding the pen still this long at the end of a stroke turns it into a clean shape.
+const HOLD_MS = 550;
+const SHAPES: { kind: ShapeKind; label: string; icon: typeof Minus }[] = [
+  { kind: "line", label: "Line (Shift: 45° steps)", icon: Minus },
+  { kind: "arrow", label: "Arrow", icon: MoveUpRight },
+  { kind: "rect", label: "Rectangle (Shift: square)", icon: Square },
+  { kind: "ellipse", label: "Ellipse (Shift: circle)", icon: Circle },
+  { kind: "triangle", label: "Triangle", icon: Triangle },
+];
 const pageNumber = (slot: string) => (/^p\d+$/.test(slot) ? Number(slot.slice(1)) : null);
 const round = (v: number) => Math.round(v * 10) / 10;
 const MIN_ZOOM = 0.4;
@@ -107,6 +125,9 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
   const [hlColor, setHlColor] = useState(HL_COLORS[0]);
   const [penWidth, setPenWidth] = useState(PEN_SIZES[1]);
   const [hlWidth, setHlWidth] = useState(HL_SIZES[1]);
+  const [shapeKind, setShapeKind] = useState<ShapeKind>("rect");
+  const [eraseWhole, setEraseWhole] = useState(true);
+  const [eraserSize, setEraserSize] = useState(ERASER_SIZES[1]);
   const [paperMenu, setPaperMenu] = useState(false);
   const [managing, setManaging] = useState(false);
   const currentSlot = useRef("p1");
@@ -556,7 +577,7 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
   }
 
   const color = tool === "hl" ? hlColor : penColor;
-  const width = tool === "hl" ? hlWidth : penWidth;
+  const width = tool === "hl" ? hlWidth : tool === "eraser" ? eraserSize : penWidth;
   function pickColor(c: string) {
     if (tool === "hl") return setHlColor(c);
     setPenColor(c);
@@ -592,6 +613,8 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
                 tool={tool}
                 color={color}
                 width={width}
+                shape={shapeKind}
+                eraseWhole={eraseWhole}
                 scroller={scrollerRef}
                 onChange={(fn, mergeUndo) => updatePage(slot, fn, mergeUndo)}
                 onRemove={pageNumber(slot) ? undefined : () => removePage(slot)}
@@ -638,8 +661,69 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
 
       {ready && (
         <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-1.5 max-w-[calc(100%-5.5rem)]">
-          {(tool === "pen" || tool === "hl" || tool === "text" || (active && notes?.pages[active.slot]?.items?.[active.i]?.t === "text")) && (
+          {tool === "eraser" && (
+            <div className="flex flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-border/60 bg-surface px-2 py-1.5 shadow-lg">
+              {(
+                [
+                  [true, "Whole line", "Touching a line erases all of it"],
+                  [false, "Partial", "Erases only the part you rub over"],
+                ] as const
+              ).map(([whole, label, hint]) => (
+                <button
+                  key={label}
+                  type="button"
+                  title={hint}
+                  aria-pressed={eraseWhole === whole}
+                  onClick={() => setEraseWhole(whole)}
+                  className={cn(
+                    "h-7 rounded-full px-3 text-xs",
+                    eraseWhole === whole ? "bg-fg/15 ring-1 ring-fg/40 text-fg" : "text-muted hover:bg-surface-2 hover:text-fg"
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+              <span className="mx-1 h-6 w-px self-center bg-border/60" />
+              {ERASER_SIZES.map((w) => (
+                <button
+                  key={w}
+                  type="button"
+                  title={`Eraser size ${w}`}
+                  aria-label={`Eraser size ${w}`}
+                  onClick={() => setEraserSize(w)}
+                  className={cn(
+                    "h-7 w-7 inline-flex items-center justify-center rounded-full",
+                    eraserSize === w ? "bg-fg/15 ring-1 ring-fg/40" : "hover:bg-surface-2"
+                  )}
+                >
+                  <span className="block rounded-full border border-fg/60" style={{ width: Math.min(20, 3 + w), height: Math.min(20, 3 + w) }} />
+                </button>
+              ))}
+            </div>
+          )}
+          {(tool === "pen" || tool === "hl" || tool === "shape" || tool === "text" || (active && notes?.pages[active.slot]?.items?.[active.i]?.t === "text")) && (
             <div className="flex flex-wrap justify-center gap-1.5 rounded-2xl border border-border/60 bg-surface px-2 py-1.5 shadow-lg">
+              {tool === "shape" && (
+                <>
+                  {SHAPES.map(({ kind, label, icon: Icon }) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      title={label}
+                      aria-label={label}
+                      aria-pressed={shapeKind === kind}
+                      onClick={() => setShapeKind(kind)}
+                      className={cn(
+                        "h-7 w-7 inline-flex items-center justify-center rounded-full",
+                        shapeKind === kind ? "bg-fg/15 ring-1 ring-fg/40 text-fg" : "text-muted hover:bg-surface-2 hover:text-fg"
+                      )}
+                    >
+                      <Icon className="h-4 w-4" />
+                    </button>
+                  ))}
+                  <span className="mx-1 h-6 w-px self-center bg-border/60" />
+                </>
+              )}
               {(tool === "hl" ? HL_COLORS : PEN_COLORS).map((c) => (
                 <button
                   key={c}
@@ -655,7 +739,7 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
                 active={!(tool === "hl" ? HL_COLORS : PEN_COLORS).includes(color)}
                 onChange={pickColor}
               />
-              {(tool === "pen" || tool === "hl") && (
+              {(tool === "pen" || tool === "hl" || tool === "shape") && (
                 <>
                   <span className="mx-1 h-6 w-px self-center bg-border/60" />
                   {(tool === "hl" ? HL_SIZES : PEN_SIZES).map((w) => (
@@ -707,6 +791,7 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
             <ToolButton label="Select text" active={tool === "select"} onClick={() => setTool("select")} icon={TextCursor} />
             <ToolButton label="Pen" active={tool === "pen"} onClick={() => setTool("pen")} icon={PenLine} />
             <ToolButton label="Highlighter" active={tool === "hl"} onClick={() => setTool("hl")} icon={Highlighter} />
+            <ToolButton label="Shapes: lines, arrows, boxes, circles (or hold the pen still at the end of a stroke)" active={tool === "shape"} onClick={() => setTool("shape")} icon={Shapes} />
             <ToolButton label="Eraser" active={tool === "eraser"} onClick={() => setTool("eraser")} icon={Eraser} />
             <ToolButton label="Lasso: circle notes to move, recolour or delete them" active={tool === "lasso"} onClick={() => setTool("lasso")} icon={LassoSelect} />
             <ToolButton label="Text box" active={tool === "text"} onClick={() => setTool("text")} icon={Type} />
@@ -960,7 +1045,7 @@ type Drag = { i: number; mode: "move" | Corner; x0: number; y0: number; dx: numb
  *  of another page. The callbacks are left out: they only close over `slot` and
  *  stable functions. */
 const MemoPdfPage = memo(PdfPage, (a, b) =>
-  (["pdfjs", "doc", "slot", "scale", "size", "notes", "tool", "color", "width", "active"] as const).every((k) => a[k] === b[k]) &&
+  (["pdfjs", "doc", "slot", "scale", "size", "notes", "tool", "color", "width", "shape", "eraseWhole", "active"] as const).every((k) => a[k] === b[k]) &&
   !a.onRemove === !b.onRemove
 );
 
@@ -975,6 +1060,8 @@ function PdfPage({
   tool,
   color,
   width: penW,
+  shape,
+  eraseWhole,
   scroller,
   onChange,
   onRemove,
@@ -991,7 +1078,10 @@ function PdfPage({
   notes?: PageNotes;
   tool: Tool;
   color: string;
+  /** Pen/marker width, or the eraser's radius while erasing. */
   width: number;
+  shape: ShapeKind;
+  eraseWhole: boolean;
   scroller: React.RefObject<HTMLDivElement | null>;
   onChange: (fn: (p: PageNotes) => PageNotes, mergeUndo?: boolean) => void;
   onRemove?: () => void;
@@ -1019,6 +1109,8 @@ function PdfPage({
   const [drag, setDrag] = useState<Drag | null>(null);
   const [boxDraft, setBoxDraft] = useState<number[] | null>(null); // text box being dragged out
   const erasing = useRef<{ id: number; last: number[]; erased: boolean } | null>(null);
+  const [eraserAt, setEraserAt] = useState<number[] | null>(null); // the eraser's ring while rubbing
+  const hold = useRef<{ x: number; y: number; timer: ReturnType<typeof setTimeout> } | null>(null);
   // Lasso: the loop being drawn, the selected strokes/items (by identity, so an
   // undo that swaps them out simply empties the selection), and a pending move.
   const [lasso, setLasso] = useState<number[] | null>(null);
@@ -1089,9 +1181,10 @@ function PdfPage({
 
   function eraseAt([x0, y0]: number[], [x1, y1]: number[]) {
     // A quick swipe leaves gaps between events: test points all along the way.
-    const steps = Math.max(1, Math.ceil(Math.hypot(x1 - x0, y1 - y0) / (ERASE_RADIUS / 2)));
+    const radius = penW;
+    const steps = Math.max(1, Math.ceil(Math.hypot(x1 - x0, y1 - y0) / (radius / 2)));
     const probes = Array.from({ length: steps + 1 }, (_, i) => [x0 + ((x1 - x0) * i) / steps, y0 + ((y1 - y0) * i) / steps]);
-    const r2 = ERASE_RADIUS * ERASE_RADIUS;
+    const r2 = radius * radius;
     // Distance to each segment, not just the sampled points: fast strokes are sparse.
     const touches = (s: Stroke, [x, y]: number[]) => {
       const reach = r2 + (s.w / 2) ** 2;
@@ -1108,8 +1201,16 @@ function PdfPage({
     // Ink only: rubbing out writing on a pasted image must not delete the image.
     // Images and text boxes are removed by selecting them (Delete key / trash button).
     if (notes?.strokes?.some(hitStroke)) {
-      // One swipe = one undo step.
-      onChange((p) => ({ ...p, strokes: (p.strokes ?? []).filter((s) => !hitStroke(s)) }), erasing.current?.erased);
+      // One swipe = one undo step. Partial: the rest of a line stays, in pieces.
+      onChange(
+        (p) => ({
+          ...p,
+          strokes: eraseWhole
+            ? (p.strokes ?? []).filter((s) => !hitStroke(s))
+            : (p.strokes ?? []).flatMap((s) => (hitStroke(s) ? cutStroke(s, probes, radius) : [s])),
+        }),
+        erasing.current?.erased
+      );
       if (erasing.current) erasing.current.erased = true;
     }
   }
@@ -1156,9 +1257,31 @@ function PdfPage({
         prepareLive(liveRef.current, w, h, scale, live);
         paintLive(liveRef.current, live);
       }
+      armHold(pt[0], pt[1]);
+    } else if (tool === "shape") {
+      if (stroke.current) {
+        if (e.pointerType === "touch") return;
+        finishStroke();
+      }
+      capture(e);
+      const live: LiveStroke = {
+        id: e.pointerId,
+        touch: e.pointerType === "touch",
+        hl: false,
+        c: color,
+        w: penW,
+        pts: pt,
+        drawn: 0,
+        sh: true,
+        kind: shape,
+        from: [pt[0], pt[1]],
+      };
+      stroke.current = live;
+      if (liveRef.current) prepareLive(liveRef.current, w, h, scale, live);
     } else if (tool === "eraser") {
       capture(e);
       erasing.current = { id: e.pointerId, last: pt, erased: false };
+      setEraserAt(pt);
       eraseAt(pt, pt);
     } else if (tool === "text") {
       // Drag out a text box (or click for a default-sized one); typing starts right away.
@@ -1169,6 +1292,14 @@ function PdfPage({
   }
   function extendStroke(e: React.PointerEvent<SVGSVGElement>) {
     const live = stroke.current!;
+    if (live.locked) return;
+    if (live.kind && live.from) {
+      // A shape follows the pen from where it started (Shift: square, circle, 45°).
+      const [x, y] = toPt(e);
+      live.pts = shapePts(live.kind, live.from[0], live.from[1], x, y, live.w, e.shiftKey);
+      if (liveRef.current) paintLive(liveRef.current, live);
+      return;
+    }
     const r = svgRef.current!.getBoundingClientRect();
     const evs = e.nativeEvent.getCoalescedEvents?.() ?? [];
     let added = false;
@@ -1177,7 +1308,38 @@ function PdfPage({
       added = addPoint(live.pts, round((ev.clientX - r.left) / scale), round((ev.clientY - r.top) / scale), 0.5 / scale) || added;
     }
     if (added && liveRef.current) paintLive(liveRef.current, live);
+    if (added) armHold(live.pts[live.pts.length - 2], live.pts[live.pts.length - 1]);
   }
+  // Holding the pen still at the end of a stroke turns it into a clean line or shape
+  // (a line keeps following the pen until it's lifted).
+  function armHold(x: number, y: number) {
+    const hd = hold.current;
+    if (hd && Math.hypot(x - hd.x, y - hd.y) < 3 / scale) return; // still holding
+    if (hd) clearTimeout(hd.timer);
+    hold.current = { x, y, timer: setTimeout(snapStroke, HOLD_MS) };
+  }
+  function disarmHold() {
+    if (hold.current) clearTimeout(hold.current.timer);
+    hold.current = null;
+  }
+  function snapStroke() {
+    hold.current = null;
+    const live = stroke.current;
+    if (!live || live.sh) return;
+    const got = recognizeShape(live.pts);
+    if (!got) return;
+    live.pts = got.pts;
+    live.sh = true;
+    if (got.kind === "line") {
+      live.kind = "line";
+      live.from = [got.pts[0], got.pts[1]];
+    } else live.locked = true;
+    if (liveRef.current) {
+      prepareLive(liveRef.current, w, h, scale, live);
+      paintLive(liveRef.current, live);
+    }
+  }
+  useEffect(() => disarmHold, []);
   function onPointerMove(e: React.PointerEvent<SVGSVGElement>) {
     if (e.pointerType === "pen" && e.buttons) penTouched();
     if (panning(e.pointerId)) return movePan(e.pointerId, e.clientX, e.clientY);
@@ -1199,18 +1361,24 @@ function PdfPage({
       const pt = toPt(e);
       eraseAt(erasing.current.last, pt);
       erasing.current.last = pt;
+      setEraserAt(pt);
     }
   }
   function dropStroke() {
+    disarmHold();
     stroke.current = null;
     clearLive(liveRef.current);
   }
   function finishStroke() {
     const live = stroke.current;
     if (!live) return;
+    disarmHold();
+    // The shape tool, tapped without dragging: nothing to keep.
+    if (live.kind && !live.drawn) return dropStroke();
     stroke.current = null;
     const done: Stroke = { c: live.c, w: live.w, pts: live.pts };
     if (live.hl) done.hl = true;
+    if (live.sh) done.sh = true;
     onChange((p) => ({ ...p, strokes: [...(p.strokes ?? []), done] }));
   }
   // The live canvas is wiped in the same frame the saved stroke appears.
@@ -1226,7 +1394,10 @@ function PdfPage({
       return;
     }
     if (e.pointerType === "touch" && (pencilOnly() || penActive())) return;
-    if (erasing.current?.id === e.pointerId) erasing.current = null;
+    if (erasing.current?.id === e.pointerId) {
+      erasing.current = null;
+      setEraserAt(null);
+    }
     if (boxDraft) {
       const [x0, y0, x1, y1] = boxDraft;
       setBoxDraft(null);
@@ -1269,7 +1440,7 @@ function PdfPage({
 
   // iPadOS: without this Scribble can swallow quick Pencil strokes, and a double
   // tap or long press brings up text selection. Must be a non-passive listener.
-  const inking = tool === "pen" || tool === "hl" || tool === "eraser" || tool === "lasso";
+  const inking = tool === "pen" || tool === "hl" || tool === "shape" || tool === "eraser" || tool === "lasso";
   useEffect(() => {
     const svg = svgRef.current;
     if (!svg || !inking) return;
@@ -1484,6 +1655,9 @@ function PdfPage({
             strokeWidth={1 / scale}
             strokeDasharray={`${4 / scale} ${3 / scale}`}
           />
+        )}
+        {eraserAt && (
+          <circle cx={eraserAt[0]} cy={eraserAt[1]} r={penW} fill="rgb(128 128 128 / 0.12)" stroke="#6b7280" strokeWidth={1 / scale} pointerEvents="none" />
         )}
         {lasso && (
           <polygon points={lasso.join(" ")} fill="rgb(37 99 235 / 0.06)" stroke="#2563eb" strokeWidth={1 / scale} strokeDasharray={`${4 / scale} ${3 / scale}`} />
@@ -1746,12 +1920,45 @@ function CustomColor({
   );
 }
 
+/** What's left of a stroke after the partial eraser passed over it at `probes`: 0, 1 or more pieces. */
+function cutStroke(s: Stroke, probes: number[][], radius: number): Stroke[] {
+  const reach2 = (radius + s.w / 2) ** 2;
+  const step = Math.max(0.5, radius / 3);
+  // Fill in sparse stretches so the cut lands where the eraser was, not at the nearest sample.
+  const p = s.pts;
+  const dense = p.slice(0, 2);
+  for (let i = 2; i < p.length - 1; i += 2) {
+    const [ax, ay, bx, by] = [p[i - 2], p[i - 1], p[i], p[i + 1]];
+    const k = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / step));
+    for (let j = 1; j < k; j++) dense.push(round(ax + ((bx - ax) * j) / k), round(ay + ((by - ay) * j) / k));
+    dense.push(bx, by);
+  }
+  const out: Stroke[] = [];
+  let run: number[] = [];
+  const flush = () => {
+    if (run.length >= 4) {
+      const piece: Stroke = { c: s.c, w: s.w, pts: run };
+      if (s.hl) piece.hl = true;
+      if (s.sh) piece.sh = true;
+      out.push(piece);
+    }
+    run = [];
+  };
+  for (let i = 0; i < dense.length - 1; i += 2) {
+    const [x, y] = [dense[i], dense[i + 1]];
+    if (probes.some(([px, py]) => (px - x) ** 2 + (py - y) ** 2 <= reach2)) flush();
+    else run.push(x, y);
+  }
+  flush();
+  return out;
+}
+
 // Memoised: a stroke object never changes (an edit makes a new one), so writing
 // the next one doesn't recompute all the others.
 const StrokePath = memo(function StrokePath({ s }: { s: Stroke }) {
   return (
     <path
-      d={strokeD(s.pts)}
+      d={s.sh ? polyD(s.pts) : strokeD(s.pts)}
       fill="none"
       stroke={s.c}
       strokeWidth={s.w}
@@ -1967,7 +2174,7 @@ async function drawNotes(g: CanvasRenderingContext2D, notes?: PageNotes) {
       g.globalAlpha = 0.35;
       g.globalCompositeOperation = "multiply";
     }
-    g.stroke(new Path2D(strokeD(s.pts)));
+    g.stroke(new Path2D(s.sh ? polyD(s.pts) : strokeD(s.pts)));
     g.restore();
   }
   for (const it of notes?.items ?? []) {
