@@ -6,6 +6,36 @@ versions follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added — Ask AI panel: reading, diagrams, controls
+
+- **Text size** (A− / A+, Ctrl/⌘ + − 0, Ctrl+scroll over the chat; remembered)
+  and **full screen** (Esc goes back). **Ctrl/⌘+J or K** opens and closes the
+  panel anywhere; Esc closes it (and no longer also closes the file viewer).
+- **Diagrams and plots**: ```` ```mermaid ```` blocks are drawn (mermaid, own
+  lazy chunk) and ```` ```svg ```` blocks shown as pictures (through `<img>`,
+  so scripts can't run); the prompt asks the AI to use them for automata,
+  graphs, trees and function plots. Each has a Source toggle.
+- **Copy** an answer or a question, **copy code** blocks, **Ask again** (last
+  answer, with the provider/model chosen now, images re-sent), **Edit and
+  resend** a question, **Stop** waiting (the server still finishes and saves
+  the answer).
+- "File · page N" under a question and its answer opens the PDF at that page.
+- Chats: **search** by title or any message (`GET /api/ai/chats?q=`), grouped
+  Today / Last 7 days / Older, inline rename and delete (no browser pop-ups),
+  **export** as Markdown or print / save as PDF.
+- Growing question box, image lightbox, suggestion chips for a new chat about
+  a file or selection, jump-to-latest button, a single composer box.
+
+### Fixed — Ask AI misreading math in selections
+
+- Selecting a formula in a PDF also attaches a **picture of the selected area**
+  (Claude), so signs, exponents and fraction bars the PDF's text layer loses
+  still reach the AI; the prompt tells it to trust the picture / page text over
+  the copied text. Symbol-font characters (U+F0xx) and ligatures are mapped
+  back, invisible characters removed.
+- Selecting math in an AI answer sends its LaTeX source instead of KaTeX's
+  doubled, garbled text.
+
 ### Added — notes on PDFs (pen, highlighter, images, text, blank pages)
 
 - PDFs now render with pdf.js (`pdfjs-dist`, own lazy chunk) instead of an

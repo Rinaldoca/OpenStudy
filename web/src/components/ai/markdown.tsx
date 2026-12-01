@@ -1,11 +1,21 @@
+import { useEffect, useRef, useState } from "react";
+import { Check, Code2, Copy, Shapes } from "lucide-react";
+import type { ExtraProps } from "react-markdown";
+
+type Element = NonNullable<ExtraProps["node"]>;
+import { useTranslation } from "react-i18next";
+import { copyText } from "@/lib/clipboard";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import "katex/dist/katex.min.css";
 
-/* AI answers: Markdown (bold, lists, tables, code) with LaTeX math via KaTeX.
- * Styles: `.ai-md` in index.css. Raw HTML in answers is not rendered. */
+/* AI answers: Markdown (bold, lists, tables, code) with LaTeX math via KaTeX,
+ * ```mermaid blocks drawn as diagrams (graphs, automata, trees) and ```svg
+ * blocks shown as pictures (function plots). Styles: `.ai-md` in index.css.
+ * Raw HTML in answers is not rendered; an SVG is shown through <img>, so any
+ * script in it can't run. */
 
 // Models also write \( … \) and \[ … \]; remark-math only knows $ … $ and $$ … $$.
 // Convert outside code spans/blocks so code samples stay untouched.
@@ -22,6 +32,107 @@ export function normalizeMath(text: string): string {
     .join("");
 }
 
+/** A code block with a copy button in its corner. */
+function CodeBlock({ children }: { children?: React.ReactNode }) {
+  const { t } = useTranslation();
+  const ref = useRef<HTMLPreElement>(null);
+  const [done, setDone] = useState(false);
+  return (
+    <div className="ai-code">
+      <pre ref={ref}>{children}</pre>
+      <button
+        type="button"
+        aria-label={t("ai.copyCode")}
+        title={t("ai.copyCode")}
+        onClick={async () => {
+          if (await copyText(ref.current?.innerText.replace(/\n$/, "") ?? "")) {
+            setDone(true);
+            setTimeout(() => setDone(false), 1500);
+          }
+        }}
+        className="ai-code-copy"
+      >
+        {done ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+      </button>
+    </div>
+  );
+}
+
+let mermaidReady: Promise<typeof import("mermaid").default> | null = null;
+function loadMermaid() {
+  // Own chunk, only downloaded when an answer has a diagram.
+  mermaidReady ??= import("mermaid").then(({ default: m }) => {
+    m.initialize({ startOnLoad: false, theme: "neutral", securityLevel: "strict", fontFamily: "inherit" });
+    return m;
+  });
+  return mermaidReady;
+}
+
+const SVG_START = /^\s*(<\?xml[^>]*>\s*)?<svg[\s>]/i;
+
+/** A drawing (mermaid diagram or SVG) on a white card, with a switch to its source. */
+function Figure({ kind, code }: { kind: "mermaid" | "svg"; code: string }) {
+  const { t } = useTranslation();
+  const [svg, setSvg] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [source, setSource] = useState(false);
+
+  useEffect(() => {
+    if (kind !== "mermaid") return;
+    let cancelled = false;
+    (async () => {
+      const mermaid = await loadMermaid();
+      if (!(await mermaid.parse(code, { suppressErrors: true }))) throw new Error("invalid diagram");
+      const out = await mermaid.render(`mmd-${Math.random().toString(36).slice(2)}`, code);
+      if (!cancelled) setSvg(out.svg);
+    })().catch(() => !cancelled && setFailed(true));
+    return () => {
+      cancelled = true;
+    };
+  }, [kind, code]);
+
+  if (failed || (kind === "svg" && !SVG_START.test(code))) {
+    return (
+      <>
+        {failed && <p className="text-xs text-muted">{t("ai.diagramFailed")}</p>}
+        <CodeBlock>
+          <code>{code}</code>
+        </CodeBlock>
+      </>
+    );
+  }
+  return (
+    <div className="ai-figure">
+      <button type="button" data-noprint className="ai-figure-toggle" onClick={() => setSource((v) => !v)}>
+        {source ? <Shapes className="h-3.5 w-3.5" /> : <Code2 className="h-3.5 w-3.5" />}
+        {source ? t("ai.showDiagram") : t("ai.showSource")}
+      </button>
+      {source ? (
+        <CodeBlock>
+          <code>{code}</code>
+        </CodeBlock>
+      ) : kind === "svg" ? (
+        <img className="ai-figure-body" alt="" src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(code.trim())}`} />
+      ) : svg ? (
+        // mermaid sanitizes its own output (securityLevel "strict").
+        <div className="ai-figure-body" dangerouslySetInnerHTML={{ __html: svg }} />
+      ) : (
+        <div className="ai-figure-body h-24 animate-pulse" />
+      )}
+    </div>
+  );
+}
+
+/** The language and text of a fenced code block, from its <pre><code class="language-x">. */
+function fence(node: Element | undefined): { lang: string; code: string } | null {
+  const code = node?.children.find((c): c is Element => c.type === "element" && c.tagName === "code");
+  if (!code) return null;
+  const cls = ([] as unknown[]).concat(code.properties?.className ?? []).map(String);
+  const lang = cls.find((c) => c.startsWith("language-"))?.slice(9).toLowerCase() ?? "";
+  const text = code.children.map((c) => (c.type === "text" ? c.value : "")).join("");
+  return { lang, code: text };
+}
+
 export function Markdown({ text }: { text: string }) {
   return (
     <div className="ai-md">
@@ -30,6 +141,11 @@ export function Markdown({ text }: { text: string }) {
         rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: "ignore" }]]}
         components={{
           a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+          pre: ({ node, children }) => {
+            const f = fence(node);
+            if (f && (f.lang === "mermaid" || f.lang === "svg")) return <Figure kind={f.lang} code={f.code} />;
+            return <CodeBlock>{children}</CodeBlock>;
+          },
         }}
       >
         {normalizeMath(text)}

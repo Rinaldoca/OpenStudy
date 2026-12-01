@@ -26,7 +26,7 @@ import {
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { API_BASE, api, apiFetch } from "@/lib/api";
-import { setOpenPage } from "@/lib/ai";
+import { GOTO_PAGE_EVENT, setOpenPage, takePendingPage } from "@/lib/ai";
 import { cn } from "@/lib/cn";
 import {
   addPoint, cancelPan, clearLive, endPan, movePan, paintLive, panActive, panning,
@@ -515,6 +515,19 @@ export function PdfView({ url, path, focused = true }: { url: string; path: stri
 
   // Track the page in view: for "add page after", pasting, Ask AI's page and the page counter.
   const notesLoaded = notes !== null;
+
+  // "Open page N" from the Ask AI panel. The page's slot exists once the notes
+  // (which hold the page layout) are loaded, so a request made earlier waits.
+  useEffect(() => {
+    if (!doc || !notesLoaded) return;
+    const go = () => {
+      const n = takePendingPage(path);
+      if (n) setTimeout(() => scrollerRef.current?.querySelector(`[data-slot="p${n}"]`)?.scrollIntoView(), 50);
+    };
+    go();
+    window.addEventListener(GOTO_PAGE_EVENT, go);
+    return () => window.removeEventListener(GOTO_PAGE_EVENT, go);
+  }, [doc, notesLoaded, path]);
   useEffect(() => {
     const scroller = scrollerRef.current;
     if (!scroller || !doc) return;
@@ -1411,7 +1424,7 @@ function PdfPage({
     >
       {n && visible && (
         <>
-          <div ref={canvasHolder} className="absolute inset-0" />
+          <div ref={canvasHolder} data-pdf-canvas className="absolute inset-0" />
           <div ref={textRef} className="textLayer" />
         </>
       )}

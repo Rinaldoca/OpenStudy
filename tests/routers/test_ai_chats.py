@@ -81,6 +81,12 @@ async def test_shared_chat_round_trip(db_conn, monkeypatch):
         msgs = r.json()["messages"]
         assert [m["author_name"] for m in msgs if m["role"] == "user"][-1] == "Kiril"
 
+        # Search matches the title or any message text; % and _ are literal.
+        assert [c["id"] for c in (await ac.get("/api/ai/chats", params={"q": "bold"})).json()] == [chat["id"]]
+        assert [c["id"] for c in (await ac.get("/api/ai/chats", params={"q": "why"})).json()] == [chat["id"]]
+        assert (await ac.get("/api/ai/chats", params={"q": "nothing like this"})).json() == []
+        assert (await ac.get("/api/ai/chats", params={"q": "%"})).json() == []
+
         # A failed AI call is stored as an error message, not lost.
         async def failing(*a, **k):
             from fastapi import HTTPException

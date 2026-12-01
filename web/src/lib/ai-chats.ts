@@ -3,7 +3,7 @@
  * messages. */
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "./api";
+import { api, apiFetch } from "./api";
 import type { ProviderId } from "./ai";
 
 export type ChatSummary = {
@@ -36,12 +36,14 @@ export function fmtTokens(n: number): string {
 }
 export type Chat = { id: string; title: string; messages: ChatMessage[]; pending: boolean };
 export type ModelOption = { id: string; label: string };
-export type PastedImage = { mime: string; data: string; url: string }; // data = base64, url = preview
+export type PastedImage = { mime: string; data: string; url: string; snap?: boolean }; // data = base64, url = preview; snap = auto-attached picture of the selection
 
-export function useChats(enabled: boolean) {
+export function useChats(enabled: boolean, search = "") {
+  const q = search.trim();
   return useQuery({
-    queryKey: ["ai", "chats"],
-    queryFn: () => api.get<ChatSummary[]>("/api/ai/chats"),
+    queryKey: ["ai", "chats", q],
+    queryFn: () => apiFetch<ChatSummary[]>("/api/ai/chats", { query: { q: q || undefined } }),
+    placeholderData: (prev) => prev, // keep the list while a new search loads
     enabled,
     refetchInterval: enabled ? 15_000 : false,
   });
@@ -77,6 +79,8 @@ export type SendInput = {
   images: PastedImage[];
   /** Course folder the AI may read (Claude); "" = off. */
   course: string;
+  /** Aborting stops *waiting* for the answer; the server still finishes it. */
+  signal?: AbortSignal;
 };
 
 export function useSendMessage(onChatCreated: (id: string) => void) {
@@ -89,16 +93,24 @@ export function useSendMessage(onChatCreated: (id: string) => void) {
         onChatCreated(chatId);
       }
       qc.invalidateQueries({ queryKey: ["ai", "chats"] });
-      return api.post<Chat>(`/api/ai/chats/${chatId}/messages`, {
-        provider: input.provider,
-        model: input.model,
-        question: input.question,
-        selection: input.selection,
-        path: input.path,
-        page: input.page,
-        images: input.images.map(({ mime, data }) => ({ mime, data })),
-        course: input.course,
+      return apiFetch<Chat>(`/api/ai/chats/${chatId}/messages`, {
+        method: "POST",
+        signal: input.signal,
+        body: {
+          provider: input.provider,
+          model: input.model,
+          question: input.question,
+          selection: input.selection,
+          path: input.path,
+          page: input.page,
+          images: input.images.map(({ mime, data }) => ({ mime, data })),
+          course: input.course,
+        },
       });
+    },
+    onError: () => {
+      // Stopped or failed: the stored question (and maybe answer) is still on the server.
+      qc.invalidateQueries({ queryKey: ["ai"] });
     },
     onSuccess: (chat) => {
       qc.setQueryData(["ai", "chat", chat.id], chat);
@@ -121,6 +133,34 @@ export function useDeleteChat() {
     mutationFn: (id: string) => api.del(`/api/ai/chats/${id}`),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["ai", "chats"] }),
   });
+}
+
+/** Chats grouped for the sidebar: today, the last 7 days, older. */
+export function groupChats<T extends { updated_at: string }>(list: T[], now = new Date()): { key: "today" | "week" | "older"; items: T[] }[] {
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const weekAgo = startOfToday - 6 * 86_400_000;
+  const groups = { today: [] as T[], week: [] as T[], older: [] as T[] };
+  for (const c of list) {
+    const ts = new Date(c.updated_at).getTime();
+    groups[ts >= startOfToday ? "today" : ts >= weekAgo ? "week" : "older"].push(c);
+  }
+  return (["today", "week", "older"] as const).filter((k) => groups[k].length).map((key) => ({ key, items: groups[key] }));
+}
+
+/** A chat as a Markdown document (for export). */
+export function chatToMarkdown(title: string, messages: ChatMessage[], names: { you: string; ai: string }): string {
+  const out = [`# ${title}`, ""];
+  for (const m of messages) {
+    if (m.role === "user") {
+      out.push(`## ${m.author_name ?? names.you}`, "");
+      if (m.context?.path) out.push(`*${m.context.path}${m.context.page ? `, p. ${m.context.page}` : ""}*`, "");
+      if (m.context?.selection) out.push(...m.context.selection.split("\n").map((l) => `> ${l}`), "");
+      out.push(m.content, "");
+    } else {
+      out.push(`## ${m.role === "error" ? "⚠️" : (m.provider ?? names.ai)}`, "", m.content, "");
+    }
+  }
+  return out.join("\n");
 }
 
 /** A value kept in localStorage (per browser), e.g. panel width or chosen model. */

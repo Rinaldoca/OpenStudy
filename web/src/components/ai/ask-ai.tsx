@@ -1,16 +1,28 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  ArrowDown,
   Check,
+  Copy,
+  Download,
+  FileText,
   FolderOpen,
   ImagePlus,
   Loader2,
+  Maximize2,
+  Minimize2,
   PanelLeft,
   Pencil,
   Plus,
+  Printer,
+  RefreshCw,
+  Search,
   Send,
   Sparkles,
+  Square,
   Trash2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
@@ -20,13 +32,16 @@ import {
   askAi,
   currentContext,
   getOpenFile,
+  gotoPage,
   useAiProviders,
   useDefaultProvider,
   type AskContext,
   type ProviderId,
 } from "@/lib/ai";
 import {
+  chatToMarkdown,
   fmtTokens,
+  groupChats,
   prepareImage,
   useChat,
   useChats,
@@ -38,8 +53,11 @@ import {
   type ChatMessage,
   type PastedImage,
 } from "@/lib/ai-chats";
+import { API_BASE } from "@/lib/api";
+import { useOpenFiles } from "@/lib/open-files";
 import { fmtDateShort } from "@/lib/time";
 import { cn } from "@/lib/cn";
+import { copyText } from "@/lib/clipboard";
 import { Markdown } from "./markdown";
 
 /* Ask AI (Claude / Gemini via the AI CLIs of the computer hosting OpenStudy)
@@ -90,6 +108,25 @@ const DEFAULT_W = 520;
 const maxWidth = () => Math.min(1200, Math.round(window.innerWidth * 0.95));
 const clampWidth = (w: number) => Math.max(MIN_W, Math.min(maxWidth(), w));
 
+const FS_MIN = 0.8;
+const FS_MAX = 1.8;
+const clampFs = (v: number) => Math.max(FS_MIN, Math.min(FS_MAX, Math.round(v * 10) / 10));
+
+const iconBtn =
+  "inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-muted hover:text-fg hover:bg-surface-2 disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted";
+const isAbort = (err: unknown) => (err as Error | undefined)?.name === "AbortError";
+const escHtml = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+
+/** The search box's text, once you stop typing. */
+function useDebounced<T>(value: T, ms: number): T {
+  const [v, setV] = useState(value);
+  useEffect(() => {
+    const id = setTimeout(() => setV(value), ms);
+    return () => clearTimeout(id);
+  }, [value, ms]);
+  return v;
+}
+
 /** Selection popup + Ask panel. Mounted once in the app shell. */
 export function AskAi() {
   const { t } = useTranslation();
@@ -98,8 +135,10 @@ export function AskAi() {
   const installed = (providers.data?.providers ?? []).filter((p) => p.installed);
   const enabled = Boolean((providers.data?.ai_enabled ?? providers.data?.local_mode) && installed.length);
   const provider = installed.some((p) => p.id === savedProvider) ? savedProvider! : installed[0]?.id;
+  const { open: openFile } = useOpenFiles();
 
   const [open, setOpen] = useState(false);
+  const [maximized, setMaximized] = useState(false);
   const [activeId, setActiveId] = useStored<string | null>("openstudy.aiChat", null);
   const [ctx, setCtx] = useState<AskContext>({});
   const [page, setPage] = useState("");
@@ -107,16 +146,35 @@ export function AskAi() {
   const [images, setImages] = useState<PastedImage[]>([]);
   const [width, setWidth] = useStored("openstudy.aiWidth", DEFAULT_W);
   const [liveWidth, setLiveWidth] = useState<number | null>(null);
+  const [fontScale, setFontScale] = useStored("openstudy.aiFontScale", 1);
   const [sidebar, setSidebar] = useStored("openstudy.aiSidebar", true);
   const [chosenModels, setChosenModels] = useStored<Record<string, string>>("openstudy.aiModels", {});
   const [courseFiles, setCourseFiles] = useStored("openstudy.aiCourseFiles", true);
   const [popup, setPopup] = useState<{ x: number; y: number; ctx: AskContext } | null>(null);
+  const [search, setSearch] = useState("");
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [lightbox, setLightbox] = useState<string | null>(null);
+  const [exportMenu, setExportMenu] = useState(false);
+  const [copied, setCopied] = useState<string | null>(null);
+  const [stopped, setStopped] = useState(false);
+  const [atBottom, setAtBottom] = useState(true);
   const panelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const logRef = useRef<HTMLDivElement>(null);
+  const aborter = useRef<AbortController | null>(null);
+  // Read by long-lived listeners (keyboard shortcut, askAi events).
+  const openRef = useRef(open);
+  const providerRef = useRef(provider);
+  useEffect(() => {
+    openRef.current = open;
+    providerRef.current = provider;
+  });
 
-  const chats = useChats(open && enabled);
+  const searchTerm = useDebounced(search, 250);
+  const chats = useChats(open && enabled, searchTerm);
   const send = useSendMessage((id) => setActiveId(id));
   const chat = useChat(open ? activeId : null, send.isPending);
   const models = useModels(open && enabled);
@@ -139,10 +197,25 @@ export function AskAi() {
     const h = (e: Event) => {
       const detail = (e as CustomEvent<AskContext>).detail;
       if (detail.selection || detail.path) {
-        setCtx(detail);
+        const { image, ...rest } = detail;
+        setCtx(rest);
         setActiveId(null);
         setPage(detail.page ? String(detail.page) : "");
+        setStopped(false);
         resetSend();
+        // A picture of the selected area, so the AI sees the formula itself (Claude only).
+        setImages((cur) => cur.filter((i) => !i.snap));
+        if (image && providerRef.current === "claude") {
+          image.toBlob(async (blob) => {
+            if (!blob) return;
+            try {
+              const img = await prepareImage(blob);
+              setImages((cur) => [...cur.filter((i) => !i.snap), { ...img, snap: true }].slice(0, 6));
+            } catch {
+              /* the text alone still goes */
+            }
+          }, "image/png");
+        }
       }
       setOpen(true);
       setPopup(null);
@@ -152,27 +225,67 @@ export function AskAi() {
     return () => window.removeEventListener(ASK_EVENT, h);
   }, [resetSend, setActiveId]);
 
+  // Ctrl/Cmd+J or +K opens or closes the panel from anywhere.
+  useEffect(() => {
+    if (!enabled) return;
+    const h = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
+      const k = e.key.toLowerCase();
+      if (k !== "j" && k !== "k") return;
+      e.preventDefault();
+      if (openRef.current) setOpen(false);
+      else askAi(currentContext());
+    };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, [enabled]);
+
   // While open (tablet/desktop), publish the panel's width as --ai-panel-w so
   // the page and the file viewer make room instead of being covered; a PDF
-  // refits to its narrower pane, live while the edge is dragged.
+  // refits to its narrower pane, live while the edge is dragged. Maximized, the
+  // panel covers everything, so nothing makes room.
   const shown = open && enabled && Boolean(provider);
   const pushWidth = clampWidth(liveWidth ?? width);
   useEffect(() => {
     const root = document.documentElement;
     const apply = () =>
-      root.style.setProperty("--ai-panel-w", shown && window.innerWidth >= 640 ? `${clampWidth(pushWidth)}px` : "0px");
+      root.style.setProperty(
+        "--ai-panel-w",
+        shown && !maximized && window.innerWidth >= 640 ? `${clampWidth(pushWidth)}px` : "0px"
+      );
     apply();
     window.addEventListener("resize", apply);
     return () => {
       window.removeEventListener("resize", apply);
       root.style.setProperty("--ai-panel-w", "0px");
     };
-  }, [shown, pushWidth]);
+  }, [shown, pushWidth, maximized]);
 
   // Keep the newest message in view.
   useEffect(() => {
     endRef.current?.scrollIntoView({ block: "end" });
   }, [messages.length, send.isPending, activeId, open]);
+
+  // The question box grows with what you type.
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight + 2, 224)}px`;
+  }, [question, shown, maximized, fontScale]);
+
+  // Ctrl + mouse wheel over the chat zooms its text (not the whole page).
+  useEffect(() => {
+    const el = logRef.current?.parentElement;
+    if (!el || !shown) return;
+    const h = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      setFontScale(clampFs(fontScale + (e.deltaY < 0 ? 0.1 : -0.1)));
+    };
+    el.addEventListener("wheel", h, { passive: false });
+    return () => el.removeEventListener("wheel", h);
+  });
 
   // Floating "Ask AI" button next to selected text.
   useEffect(() => {
@@ -234,37 +347,112 @@ export function AskAi() {
     }
   }
 
-  function sendNow() {
-    const q = question.trim();
-    if (!q || send.isPending || imagesBlocked) return;
-    const pdf = ctx.path?.toLowerCase().endsWith(".pdf");
+  /** Send one question. `fromBox`: it came from the question box (so clear the box on success, restore on failure). */
+  function submit(q: string, c: AskContext, pg: string, imgs: PastedImage[], fromBox: boolean) {
+    const pdf = c.path?.toLowerCase().endsWith(".pdf");
+    const ac = new AbortController();
+    aborter.current = ac;
+    setStopped(false);
     send.mutate(
       {
         chatId: activeId,
         provider: currentProvider,
         model,
         question: q,
-        selection: ctx.selection,
-        path: ctx.path,
-        page: pdf && Number(page) > 0 ? Number(page) : undefined,
-        images,
-        course: courseFiles && canReadFolder ? course : "",
+        selection: c.selection,
+        path: c.path,
+        page: pdf && Number(pg) > 0 ? Number(pg) : undefined,
+        images: imgs,
+        course: courseFiles && canReadFolder ? courseFor(c) : "",
+        signal: ac.signal,
       },
       {
         onSuccess: () => {
-          setCtx({});
-          setImages([]);
+          if (fromBox) {
+            setCtx({});
+            setImages([]);
+          }
         },
-        onError: () => setQuestion(q),
+        onError: (err) => {
+          if (fromBox && !isAbort(err)) setQuestion(q);
+        },
       }
     );
-    setQuestion("");
+    if (fromBox) setQuestion("");
+  }
+
+  function sendNow() {
+    askNow(question.trim());
+  }
+
+  function askNow(q: string) {
+    if (!q || send.isPending || imagesBlocked) return;
+    submit(q, ctx, page, images, true);
+  }
+
+  /** Stop waiting for the answer. The AI still finishes on the server; its answer appears in the chat when it's done. */
+  function stop() {
+    aborter.current?.abort();
+    setStopped(true);
+    toast.info(t("ai.stopped"));
+  }
+
+  /** Ask the same question again, with the provider and model chosen now. */
+  async function regenerate(q: ChatMessage) {
+    if (send.isPending) return;
+    let imgs: PastedImage[] = [];
+    if (q.images.length) {
+      if (!canSeeImages) {
+        toast.error(t("ai.imagesNeedClaude"));
+        return;
+      }
+      try {
+        imgs = await Promise.all(
+          q.images.map(async (id) => {
+            const r = await fetch(`${API_BASE}/api/ai/images/${id}`, { credentials: "include" });
+            if (!r.ok) throw new Error(String(r.status));
+            return prepareImage(await r.blob());
+          })
+        );
+      } catch (err) {
+        toast.error(t("ai.imageFailed", { msg: (err as Error).message }));
+        return;
+      }
+    }
+    const c = q.context ?? {};
+    submit(q.content, c, c.page ? String(c.page) : "", imgs, false);
+  }
+
+  /** Put an earlier question back in the box to change it and send it again. */
+  function editQuestion(q: ChatMessage) {
+    setQuestion(q.content);
+    setCtx(q.context ?? {});
+    setPage(q.context?.page ? String(q.context.page) : "");
+    setTimeout(() => {
+      inputRef.current?.focus();
+      inputRef.current?.setSelectionRange(q.content.length, q.content.length);
+    }, 0);
+  }
+
+  async function copy(key: string, text: string) {
+    if (await copyText(text)) {
+      setCopied(key);
+      setTimeout(() => setCopied((cur) => (cur === key ? null : cur)), 1500);
+    }
+  }
+
+  /** Show page `n` of a file in the viewer (opening it if needed). */
+  function showPage(path: string, n?: number) {
+    if (getOpenFile() !== path) openFile(path);
+    if (n) gotoPage(path, n);
+    if (window.innerWidth < 640 || maximized) setOpen(false); // the panel would cover it
   }
 
   function newChat() {
     setActiveId(null);
     setCtx({});
     setImages([]);
+    setStopped(false);
     send.reset();
     if (window.innerWidth < 640) setSidebar(false);
     setTimeout(() => inputRef.current?.focus(), 0);
@@ -283,20 +471,85 @@ export function AskAi() {
     window.addEventListener("pointerup", up);
   }
 
+  const zoomBy = (d: number) => setFontScale(clampFs(fontScale + d));
+
+  function onPanelKey(e: React.KeyboardEvent) {
+    const mod = e.ctrlKey || e.metaKey;
+    if (e.key === "Escape" && (e.target as HTMLElement).tagName !== "SELECT") {
+      e.nativeEvent.stopPropagation(); // don't also close the file viewer underneath
+      if (lightbox) setLightbox(null);
+      else if (exportMenu) setExportMenu(false);
+      else if (maximized) setMaximized(false);
+      else setOpen(false);
+    } else if (mod && (e.key === "+" || e.key === "=")) {
+      e.preventDefault();
+      zoomBy(0.1);
+    } else if (mod && (e.key === "-" || e.key === "_")) {
+      e.preventDefault();
+      zoomBy(-0.1);
+    } else if (mod && e.key === "0") {
+      e.preventDefault();
+      setFontScale(1);
+    }
+  }
+
+  const chatTitle = (activeId && chat.data?.title) || t("ai.newChat");
+
+  function downloadMarkdown() {
+    setExportMenu(false);
+    const md = chatToMarkdown(chatTitle, messages, { you: t("ai.you"), ai: "AI" });
+    const url = URL.createObjectURL(new Blob([md], { type: "text/markdown;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${chatTitle.replace(/[\\/:*?"<>|\n\r]+/g, " ").trim().slice(0, 80) || "chat"}.md`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  /** The chat in a clean window, ready for the browser's print dialog (Save as PDF). */
+  function printChat() {
+    setExportMenu(false);
+    const log = logRef.current;
+    if (!log) return;
+    const w = window.open("", "_blank");
+    if (!w) {
+      toast.error(t("ai.popupBlocked"));
+      return;
+    }
+    const css = Array.from(document.querySelectorAll('link[rel="stylesheet"], style')).map((n) => n.outerHTML).join("\n");
+    w.document.write(
+      `<!doctype html><html><head><meta charset="utf-8"><base href="${location.origin}/"><title>${escHtml(chatTitle)}</title>${css}` +
+        `<style>html,body{background:#fff!important;color:#111!important}body{max-width:800px;margin:0 auto;padding:24px}` +
+        `[data-noprint]{display:none!important}.flex-col{display:flex;flex-direction:column;gap:20px}</style></head>` +
+        `<body><h1 style="font-size:20px;font-weight:700;margin:0 0 16px">${escHtml(chatTitle)}</h1>${log.innerHTML}</body></html>`
+    );
+    w.document.close();
+    setTimeout(() => {
+      w.focus();
+      w.print();
+    }, 800);
+  }
+
   // The course the AI may read: of the file this question is about, the open
   // file, the folder you're in (?dir=), or the chat's last question.
   const firstSegment = (p?: string | null) => (p && p.includes("/") ? p.split("/")[0] : "");
-  const course =
-    firstSegment(ctx.path) ||
-    firstSegment(getOpenFile()) ||
-    (new URLSearchParams(window.location.search).get("dir") ?? "").split("/")[0] ||
-    firstSegment([...messages].reverse().find((m) => m.context?.path)?.context?.path);
+  function courseFor(c: AskContext) {
+    return (
+      firstSegment(c.path) ||
+      firstSegment(getOpenFile()) ||
+      (new URLSearchParams(window.location.search).get("dir") ?? "").split("/")[0] ||
+      firstSegment([...messages].reverse().find((m) => m.context?.path)?.context?.path)
+    );
+  }
+  const course = courseFor(ctx);
   const canReadFolder = currentProvider === "claude";
   const canSeeImages = currentProvider === "claude";
   const imagesBlocked = images.length > 0 && !canSeeImages;
 
   const panelWidth = clampWidth(liveWidth ?? width);
-  const wide = panelWidth >= 640;
+  const wide = (maximized ? window.innerWidth : panelWidth) >= 640;
   const isPdf = ctx.path?.toLowerCase().endsWith(".pdf");
   const sending = send.isPending ? send.variables : undefined;
   const last = messages[messages.length - 1];
@@ -304,6 +557,11 @@ export function AskAi() {
   const showOptimistic = sending && !(last?.role === "user" && last.content === sending.question);
   const othersPending = chat.data?.pending && !send.isPending;
   const chatTokens = messages.reduce((sum, m) => sum + (m.usage ? m.usage.input + m.usage.output : 0), 0);
+  const sendError = send.error && !isAbort(send.error) ? (send.error as Error).message : null;
+  const groups = groupChats(chats.data ?? []);
+  const groupLabel = { today: t("ai.groupToday"), week: t("ai.groupWeek"), older: t("ai.groupOlder") };
+  const column = maximized ? "mx-auto w-full max-w-3xl" : "";
+  const pct = Math.round(fontScale * 100);
 
   return (
     <>
@@ -325,7 +583,7 @@ export function AskAi() {
         <button
           type="button"
           aria-label={t("ai.ask")}
-          title={t("ai.ask")}
+          title={`${t("ai.ask")} (Ctrl+J)`}
           // Keep the text selection alive so it's sent along.
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => askAi(currentContext())}
@@ -340,7 +598,8 @@ export function AskAi() {
           ref={panelRef}
           role="dialog"
           aria-label={t("ai.ask")}
-          style={{ "--ai-w": `${panelWidth}px` } as React.CSSProperties}
+          style={{ "--ai-w": `${panelWidth}px`, "--ai-fs": fontScale } as React.CSSProperties}
+          onKeyDown={onPanelKey}
           onDragOver={(e) => {
             if (e.dataTransfer.types.includes("Files")) e.preventDefault();
           }}
@@ -351,15 +610,22 @@ export function AskAi() {
               void addImages(files);
             }
           }}
-          className="fixed z-[60] inset-x-0 bottom-0 h-[88dvh] sm:inset-auto sm:right-0 sm:top-0 sm:h-[100dvh] sm:w-[var(--ai-w)] flex bg-surface text-fg border-t sm:border-t-0 sm:border-l border-border/60 shadow-2xl"
+          className={cn(
+            "fixed z-[60] flex bg-surface text-fg border-border/60 shadow-2xl",
+            maximized
+              ? "inset-0 h-[100dvh] w-full"
+              : "inset-x-0 bottom-0 h-[88dvh] border-t sm:inset-auto sm:right-0 sm:top-0 sm:h-[100dvh] sm:w-[var(--ai-w)] sm:border-t-0 sm:border-l"
+          )}
         >
           {/* Drag the left edge to make the panel wider or narrower; double-click resets. */}
-          <div
-            onPointerDown={startResize}
-            onDoubleClick={() => setWidth(DEFAULT_W)}
-            title={t("ai.resize")}
-            className="hidden sm:block absolute left-0 top-0 h-full w-2 -translate-x-1/2 cursor-col-resize z-20 hover:bg-info/40 active:bg-info/60"
-          />
+          {!maximized && (
+            <div
+              onPointerDown={startResize}
+              onDoubleClick={() => setWidth(DEFAULT_W)}
+              title={t("ai.resize")}
+              className="hidden sm:block absolute left-0 top-0 h-full w-2 -translate-x-1/2 cursor-col-resize z-20 hover:bg-info/40 active:bg-info/60"
+            />
+          )}
 
           {sidebar && (
             <aside
@@ -387,293 +653,556 @@ export function AskAi() {
                 <Plus className="h-4 w-4" />
                 {t("ai.newChat")}
               </button>
+              <div className="relative mx-3 mb-2">
+                <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                <input
+                  type="search"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder={t("ai.search")}
+                  aria-label={t("ai.search")}
+                  className="w-full rounded-md border border-border/60 bg-surface-2 py-1.5 pl-7 pr-2 text-sm"
+                />
+              </div>
               <div className="flex-1 min-h-0 overflow-y-auto px-2 pb-3">
                 {chats.isPending && <Loader2 className="h-4 w-4 animate-spin text-muted m-3" />}
-                {chats.data?.length === 0 && <p className="px-2 py-3 text-xs text-muted">{t("ai.noChats")}</p>}
-                {chats.data?.map((c) => (
-                  <div
-                    key={c.id}
-                    role="button"
-                    tabIndex={0}
-                    className={cn(
-                      "group flex items-start gap-1 rounded-md px-2 py-2 cursor-pointer",
-                      c.id === activeId ? "bg-surface-2" : "hover:bg-surface-2/60"
-                    )}
-                    onClick={() => {
-                      setActiveId(c.id);
-                      setCtx({});
-                      send.reset();
-                      if (!wide) setSidebar(false);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") (e.currentTarget as HTMLElement).click();
-                    }}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="text-sm truncate">{c.title || t("ai.untitled")}</div>
-                      <div className="text-[11px] text-muted truncate">
-                        {[c.created_by_name, fmtDateShort(c.updated_at)].filter(Boolean).join(" · ")}
-                      </div>
+                {chats.data?.length === 0 && (
+                  <p className="px-2 py-3 text-xs text-muted">{searchTerm.trim() ? t("ai.noResults") : t("ai.noChats")}</p>
+                )}
+                {groups.map((g) => (
+                  <div key={g.key}>
+                    <div className="px-2 pt-3 pb-1 text-[11px] font-medium uppercase tracking-wide text-muted">
+                      {groupLabel[g.key]}
                     </div>
-                    <button
-                      type="button"
-                      aria-label={t("ai.rename")}
-                      title={t("ai.rename")}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        const title = window.prompt(t("ai.renamePrompt"), c.title);
-                        if (title?.trim()) renameChat.mutate({ id: c.id, title: title.trim() });
-                      }}
-                      className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 text-muted hover:text-fg"
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={t("ai.delete")}
-                      title={t("ai.delete")}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (!window.confirm(t("ai.deleteConfirm", { title: c.title || t("ai.untitled") }))) return;
-                        deleteChat.mutate(c.id);
-                        if (c.id === activeId) newChat();
-                      }}
-                      className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 text-muted hover:text-critical"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    {g.items.map((c) => (
+                      <div
+                        key={c.id}
+                        role="button"
+                        tabIndex={0}
+                        className={cn(
+                          "group flex items-start gap-1 rounded-md px-2 py-2 cursor-pointer",
+                          c.id === activeId ? "bg-surface-2" : "hover:bg-surface-2/60"
+                        )}
+                        onClick={() => {
+                          if (renaming === c.id || confirmDelete === c.id) return;
+                          setActiveId(c.id);
+                          setCtx({});
+                          setStopped(false);
+                          send.reset();
+                          if (!wide) setSidebar(false);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.target === e.currentTarget && e.key === "Enter") (e.currentTarget as HTMLElement).click();
+                        }}
+                      >
+                        <div className="min-w-0 flex-1">
+                          {renaming === c.id ? (
+                            <input
+                              autoFocus
+                              defaultValue={c.title}
+                              maxLength={200}
+                              aria-label={t("ai.rename")}
+                              onClick={(e) => e.stopPropagation()}
+                              onFocus={(e) => e.currentTarget.select()}
+                              onKeyDown={(e) => {
+                                e.stopPropagation();
+                                if (e.key === "Enter") e.currentTarget.blur();
+                                else if (e.key === "Escape") {
+                                  e.currentTarget.dataset.cancel = "1";
+                                  e.currentTarget.blur();
+                                }
+                              }}
+                              onBlur={(e) => {
+                                const title = e.currentTarget.value.trim();
+                                if (!e.currentTarget.dataset.cancel && title && title !== c.title)
+                                  renameChat.mutate({ id: c.id, title });
+                                setRenaming(null);
+                              }}
+                              className="w-full rounded border border-border bg-surface px-1.5 py-0.5 text-sm"
+                            />
+                          ) : confirmDelete === c.id ? (
+                            <div className="text-sm text-critical">{t("ai.deleteConfirmShort")}</div>
+                          ) : (
+                            <>
+                              <div className="text-sm truncate">{c.title || t("ai.untitled")}</div>
+                              <div className="text-[11px] text-muted truncate">
+                                {[c.created_by_name, fmtDateShort(c.updated_at)].filter(Boolean).join(" · ")}
+                              </div>
+                            </>
+                          )}
+                        </div>
+                        {confirmDelete === c.id ? (
+                          <>
+                            <button
+                              type="button"
+                              aria-label={t("ai.delete")}
+                              title={t("ai.delete")}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                deleteChat.mutate(c.id);
+                                setConfirmDelete(null);
+                                if (c.id === activeId) newChat();
+                              }}
+                              className="p-1 text-critical hover:opacity-80"
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={t("ai.cancel")}
+                              title={t("ai.cancel")}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setConfirmDelete(null);
+                              }}
+                              className="p-1 text-muted hover:text-fg"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </>
+                        ) : (
+                          renaming !== c.id && (
+                            <>
+                              <button
+                                type="button"
+                                aria-label={t("ai.rename")}
+                                title={t("ai.rename")}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setRenaming(c.id);
+                                }}
+                                className="opacity-0 group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100 p-1 text-muted hover:text-fg"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={t("ai.delete")}
+                                title={t("ai.delete")}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDelete(c.id);
+                                }}
+                                className="opacity-0 group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100 p-1 text-muted hover:text-critical"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </>
+                          )
+                        )}
+                      </div>
+                    ))}
                   </div>
                 ))}
               </div>
             </aside>
           )}
 
-          <section className="flex-1 min-w-0 flex flex-col">
-            <div className="flex items-center gap-2 border-b border-border/60 px-3 py-3">
+          <section className="relative flex-1 min-w-0 flex flex-col">
+            <div className="flex items-center gap-1 border-b border-border/60 px-3 py-2">
               {!sidebar && (
                 <button
                   type="button"
                   onClick={() => setSidebar(true)}
                   aria-label={t("ai.toggleSidebar")}
                   title={t("ai.chats")}
-                  className="touch-target inline-flex items-center justify-center rounded-md text-muted hover:text-fg hover:bg-surface-2"
+                  className={iconBtn}
                 >
                   <PanelLeft className="h-4 w-4" />
                 </button>
               )}
-              <Sparkles className="h-4 w-4 shrink-0" />
-              <span className="text-sm font-semibold flex-1 truncate">
-                {(activeId && chat.data?.title) || t("ai.newChat")}
-              </span>
+              <Sparkles className="ml-1 h-4 w-4 shrink-0" />
+              <span className="ml-1 text-sm font-semibold flex-1 min-w-0 truncate">{chatTitle}</span>
               {chatTokens > 0 && (
-                <span className="text-[11px] text-muted tnum shrink-0" title={t("ai.chatTokensHint")}>
+                <span className="hidden md:inline text-[11px] text-muted tnum shrink-0 mr-1" title={t("ai.chatTokensHint")}>
                   {t("ai.chatTokens", { total: fmtTokens(chatTokens) })}
                 </span>
               )}
               <button
                 type="button"
-                onClick={newChat}
-                aria-label={t("ai.newChat")}
-                title={t("ai.newChat")}
-                className="touch-target inline-flex items-center justify-center rounded-md text-muted hover:text-fg hover:bg-surface-2"
+                onClick={() => zoomBy(-0.1)}
+                disabled={fontScale <= FS_MIN}
+                aria-label={t("ai.zoomOut")}
+                title={`${t("ai.zoomOut")} (Ctrl −)`}
+                className={iconBtn}
               >
+                <ZoomOut className="h-4 w-4" />
+              </button>
+              {pct !== 100 && (
+                <button
+                  type="button"
+                  onClick={() => setFontScale(1)}
+                  title={t("ai.zoomReset")}
+                  className="text-[11px] text-muted hover:text-fg tnum w-9 shrink-0 text-center"
+                >
+                  {pct}%
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => zoomBy(0.1)}
+                disabled={fontScale >= FS_MAX}
+                aria-label={t("ai.zoomIn")}
+                title={`${t("ai.zoomIn")} (Ctrl +)`}
+                className={iconBtn}
+              >
+                <ZoomIn className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setExportMenu((v) => !v)}
+                disabled={!activeId || messages.length === 0}
+                aria-label={t("ai.export")}
+                title={t("ai.export")}
+                className={iconBtn}
+              >
+                <Download className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setMaximized((v) => !v)}
+                aria-label={maximized ? t("ai.restore") : t("ai.maximize")}
+                title={maximized ? t("ai.restore") : t("ai.maximize")}
+                className={cn(iconBtn, "hidden sm:inline-flex")}
+              >
+                {maximized ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+              </button>
+              <button type="button" onClick={newChat} aria-label={t("ai.newChat")} title={t("ai.newChat")} className={iconBtn}>
                 <Plus className="h-4 w-4" />
               </button>
               <button
                 type="button"
                 onClick={() => setOpen(false)}
-                aria-label="Close"
-                className="touch-target inline-flex items-center justify-center rounded-md text-muted hover:text-fg hover:bg-surface-2"
+                aria-label={t("ai.close")}
+                title={`${t("ai.close")} (Esc)`}
+                className={iconBtn}
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 flex flex-col gap-5">
-              {!activeId && !sending && <p className="text-sm text-muted">{t("ai.emptyChat")}</p>}
-              {activeId && chat.isPending && <Loader2 className="h-4 w-4 animate-spin text-muted" />}
-              {messages.map((m) => (
-                <Message key={m.id} m={m} />
-              ))}
-              {showOptimistic && sending && (
-                <Message
-                  m={{
-                    id: -1,
-                    role: "user",
-                    content: sending.question,
-                    provider: sending.provider,
-                    model: sending.model,
-                    context: null,
-                    created_at: "",
-                    author_name: null,
-                    images: [],
-                  }}
-                  localImages={sending.images}
+            {exportMenu && (
+              <>
+                <button
+                  type="button"
+                  aria-label={t("ai.close")}
+                  className="absolute inset-0 z-20 cursor-default"
+                  onClick={() => setExportMenu(false)}
                 />
-              )}
-              {sending && (
-                <p className="flex items-center gap-2 text-sm text-muted">
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  {t("ai.thinking", { name: PROVIDER_LABELS[sending.provider] })}
-                </p>
-              )}
-              {othersPending && (
-                <p className="flex items-center gap-2 text-sm text-muted">
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  {t("ai.waitingForOther")}
-                </p>
-              )}
-              {send.error && <p className="text-sm text-critical">{(send.error as Error).message}</p>}
-              <div ref={endRef} />
-            </div>
+                <div className="absolute right-3 top-12 z-30 w-52 overflow-hidden rounded-md border border-border/60 bg-surface shadow-lg">
+                  <button
+                    type="button"
+                    onClick={downloadMarkdown}
+                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-surface-2"
+                  >
+                    <FileText className="h-4 w-4 text-muted" />
+                    {t("ai.exportMd")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={printChat}
+                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-surface-2"
+                  >
+                    <Printer className="h-4 w-4 text-muted" />
+                    {t("ai.exportPdf")}
+                  </button>
+                </div>
+              </>
+            )}
 
-            <div className="border-t border-border/60 p-3 flex flex-col gap-2">
-              {(ctx.path || ctx.selection) && (
-                <div className="flex flex-col gap-1.5 text-xs text-muted">
-                  {ctx.path && (
-                    <div className="flex items-center gap-2">
-                      <span className="truncate flex-1" title={ctx.path}>
-                        {t("ai.file", { name: ctx.path.split("/").pop() })}
-                      </span>
-                      {isPdf && (
-                        <label className="flex items-center gap-1 shrink-0">
-                          {t("ai.page")}
-                          <input
-                            type="number"
-                            min={1}
-                            value={page}
-                            onChange={(e) => setPage(e.target.value)}
-                            placeholder={t("ai.pageAll")}
-                            className="w-16 rounded border border-border/60 bg-surface-2 px-1.5 py-0.5 text-fg"
-                          />
-                        </label>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => setCtx({})}
-                        aria-label={t("ai.removeContext")}
-                        title={t("ai.removeContext")}
-                        className="p-0.5 hover:text-fg"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  )}
-                  {ctx.selection && (
-                    <blockquote className="border-l-2 border-border pl-2 line-clamp-3 whitespace-pre-wrap">
-                      {ctx.selection}
-                    </blockquote>
-                  )}
-                </div>
+            <div className="relative flex-1 min-h-0 flex flex-col">
+              {!atBottom && messages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" })}
+                  aria-label={t("ai.jumpLatest")}
+                  title={t("ai.jumpLatest")}
+                  className="absolute bottom-3 left-1/2 z-10 inline-flex h-9 w-9 -translate-x-1/2 items-center justify-center rounded-full border border-border/60 bg-surface shadow-lg hover:bg-surface-2"
+                >
+                  <ArrowDown className="h-4 w-4" />
+                </button>
               )}
-              {images.length > 0 && (
-                <div className="flex flex-wrap gap-2">
-                  {images.map((img, i) => (
-                    <div key={img.url} className="relative">
-                      <img src={img.url} alt="" className="h-16 w-16 rounded-md object-cover border border-border/60" />
-                      <button
-                        type="button"
-                        aria-label={t("ai.removeImage")}
-                        onClick={() => setImages((cur) => cur.filter((_, j) => j !== i))}
-                        className="absolute -top-1.5 -right-1.5 h-5 w-5 rounded-full bg-fg text-bg inline-flex items-center justify-center"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-              {course && canReadFolder && (
-                <label className="flex items-center gap-2 text-xs text-muted cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={courseFiles}
-                    onChange={(e) => setCourseFiles(e.target.checked)}
-                    className="accent-current"
-                  />
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  <span className="truncate">{t("ai.courseFiles", { course })}</span>
-                </label>
-              )}
-              {!canReadFolder && (course || images.length > 0) && (
-                <p className={cn("text-xs", imagesBlocked ? "text-critical" : "text-muted")}>
-                  {t(imagesBlocked ? "ai.imagesNeedClaude" : "ai.geminiNoFiles")}
-                </p>
-              )}
-              <textarea
-                ref={inputRef}
-                value={question}
-                onChange={(e) => setQuestion(e.target.value)}
-                onPaste={onPaste}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    sendNow();
-                  }
+              <div
+                className="flex-1 min-h-0 overflow-y-auto px-4 py-4"
+                onScroll={(e) => {
+                  const el = e.currentTarget;
+                  const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+                  if (bottom !== atBottom) setAtBottom(bottom);
                 }}
-                rows={3}
-                placeholder={t("ai.placeholder")}
-                className="w-full resize-none rounded-md border border-border/60 bg-surface-2 px-3 py-2 text-[15px]"
-              />
-              <div className="flex items-center gap-2">
-                <select
-                  value={currentProvider}
-                  onChange={(e) => setSavedProvider(e.target.value as ProviderId)}
-                  aria-label={t("ai.provider")}
-                  className="rounded-md border border-border/60 bg-surface-2 px-2 py-1 text-sm"
-                >
-                  {installed.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {PROVIDER_LABELS[p.id]}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  value={model}
-                  onChange={(e) => setChosenModels({ ...chosenModels, [currentProvider]: e.target.value })}
-                  aria-label={t("ai.model")}
-                  disabled={modelOptions.length <= 1}
-                  className="min-w-0 flex-1 max-w-[16rem] rounded-md border border-border/60 bg-surface-2 px-2 py-1 text-sm disabled:opacity-60"
-                >
-                  {(modelOptions.length ? modelOptions : [{ id: "", label: "" }]).map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.id ? m.label : t("ai.modelDefault")}
-                    </option>
-                  ))}
-                </select>
-                <span className="flex-1" />
-                <button
-                  type="button"
-                  onClick={() => fileRef.current?.click()}
-                  aria-label={t("ai.attach")}
-                  title={t("ai.attach")}
-                  className="touch-target inline-flex items-center justify-center rounded-md text-muted hover:text-fg hover:bg-surface-2"
-                >
-                  <ImagePlus className="h-4 w-4" />
-                </button>
-                <input
-                  ref={fileRef}
-                  type="file"
-                  accept="image/*"
-                  multiple
-                  className="hidden"
-                  onChange={(e) => {
-                    const files = Array.from(e.target.files ?? []);
-                    e.target.value = "";
-                    void addImages(files);
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={sendNow}
-                  disabled={!question.trim() || send.isPending || imagesBlocked}
-                  aria-label={t("ai.send")}
-                  className="touch-target inline-flex items-center justify-center rounded-md bg-fg text-bg px-3 disabled:opacity-50"
-                >
-                  <Send className="h-4 w-4" />
-                </button>
+              >
+                <div ref={logRef} className={cn("flex flex-col gap-5", column)}>
+                  {!activeId && !sending && (
+                    <div className="flex flex-col items-start gap-3 pt-2">
+                      <span className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-surface-2">
+                        <Sparkles className="h-4 w-4" />
+                      </span>
+                      <p className="text-sm text-muted">{t("ai.emptyChat")}</p>
+                      {(ctx.path || ctx.selection || images.length > 0) && (
+                        <div className="flex flex-wrap gap-2">
+                          {(["suggestExplain", "suggestSteps", "suggestQuiz", "suggestSummary"] as const).map((k) => (
+                            <button
+                              key={k}
+                              type="button"
+                              onClick={() => askNow(t(`ai.${k}`))}
+                              disabled={imagesBlocked}
+                              className="rounded-full border border-border/60 px-3 py-1.5 text-sm hover:bg-surface-2 disabled:opacity-50"
+                            >
+                              {t(`ai.${k}`)}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {activeId && chat.isPending && <Loader2 className="h-4 w-4 animate-spin text-muted" />}
+                  {messages.map((m, i) => {
+                    const prev = messages[i - 1];
+                    const isLast = i === messages.length - 1;
+                    return (
+                      <Message
+                        key={m.id}
+                        m={m}
+                        // An answer links to the file and page its question was about.
+                        source={m.role !== "user" && prev?.role === "user" ? prev.context : null}
+                        copied={copied === `m${m.id}`}
+                        onCopy={() => void copy(`m${m.id}`, m.content)}
+                        onEdit={m.role === "user" ? () => editQuestion(m) : undefined}
+                        onRegenerate={
+                          isLast && m.role !== "user" && prev?.role === "user" && !send.isPending
+                            ? () => void regenerate(prev)
+                            : undefined
+                        }
+                        onImage={setLightbox}
+                        onOpenPage={showPage}
+                      />
+                    );
+                  })}
+                  {showOptimistic && sending && (
+                    <Message
+                      m={{
+                        id: -1,
+                        role: "user",
+                        content: sending.question,
+                        provider: sending.provider,
+                        model: sending.model,
+                        context: null,
+                        created_at: "",
+                        author_name: null,
+                        images: [],
+                      }}
+                      localImages={sending.images}
+                      onImage={setLightbox}
+                      onOpenPage={showPage}
+                    />
+                  )}
+                  {sending && (
+                    <p className="flex items-center gap-2 text-sm text-muted">
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      {t("ai.thinking", { name: PROVIDER_LABELS[sending.provider] })}
+                    </p>
+                  )}
+                  {othersPending && (
+                    <p data-noprint className="flex items-center gap-2 text-sm text-muted">
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      {stopped ? t("ai.stillWorking") : t("ai.waitingForOther")}
+                    </p>
+                  )}
+                  {sendError && <p className="text-sm text-critical">{sendError}</p>}
+                  <div ref={endRef} />
+                </div>
               </div>
             </div>
+
+            <div className="border-t border-border/60 p-3">
+              <div className={cn("flex flex-col gap-2", column)}>
+                {(ctx.path || ctx.selection) && (
+                  <div className="flex flex-col gap-1.5 text-xs text-muted">
+                    {ctx.path && (
+                      <div className="flex items-center gap-2">
+                        <span className="truncate flex-1" title={ctx.path}>
+                          {t("ai.file", { name: ctx.path.split("/").pop() })}
+                        </span>
+                        {isPdf && (
+                          <label className="flex items-center gap-1 shrink-0">
+                            {t("ai.page")}
+                            <input
+                              type="number"
+                              min={1}
+                              value={page}
+                              onChange={(e) => setPage(e.target.value)}
+                              placeholder={t("ai.pageAll")}
+                              className="w-16 rounded border border-border/60 bg-surface-2 px-1.5 py-0.5 text-fg"
+                            />
+                          </label>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setCtx({})}
+                          aria-label={t("ai.removeContext")}
+                          title={t("ai.removeContext")}
+                          className="p-0.5 hover:text-fg"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    )}
+                    {ctx.selection && (
+                      <blockquote className="border-l-2 border-border pl-2 line-clamp-3 whitespace-pre-wrap">
+                        {ctx.selection}
+                      </blockquote>
+                    )}
+                  </div>
+                )}
+                {images.length > 0 && (
+                  <div className="flex flex-wrap gap-2">
+                    {images.map((img, i) => (
+                      <div key={img.url} className="relative">
+                        <img
+                          src={img.url}
+                          alt=""
+                          title={img.snap ? t("ai.selectionPicture") : undefined}
+                          onClick={() => setLightbox(img.url)}
+                          className={cn(
+                            "h-16 max-w-[10rem] cursor-zoom-in rounded-md border border-border/60 bg-white",
+                            img.snap ? "w-auto object-contain" : "w-16 object-cover"
+                          )}
+                        />
+                        <button
+                          type="button"
+                          aria-label={t("ai.removeImage")}
+                          onClick={() => setImages((cur) => cur.filter((_, j) => j !== i))}
+                          className="absolute -top-1.5 -right-1.5 h-5 w-5 rounded-full bg-fg text-bg inline-flex items-center justify-center"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {course && canReadFolder && (
+                  <label className="flex items-center gap-2 text-xs text-muted cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={courseFiles}
+                      onChange={(e) => setCourseFiles(e.target.checked)}
+                      className="accent-current"
+                    />
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    <span className="truncate">{t("ai.courseFiles", { course })}</span>
+                  </label>
+                )}
+                {!canReadFolder && (course || images.length > 0) && (
+                  <p className={cn("text-xs", imagesBlocked ? "text-critical" : "text-muted")}>
+                    {t(imagesBlocked ? "ai.imagesNeedClaude" : "ai.geminiNoFiles")}
+                  </p>
+                )}
+                <div className="rounded-xl border border-border/60 bg-surface-2 transition-colors focus-within:border-fg/40">
+                  <textarea
+                    ref={inputRef}
+                    value={question}
+                    onChange={(e) => setQuestion(e.target.value)}
+                    onPaste={onPaste}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        sendNow();
+                      }
+                    }}
+                    rows={2}
+                    placeholder={t("ai.placeholder")}
+                    className="block w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-[15px] outline-none placeholder:text-muted"
+                  />
+                  <div className="flex items-center gap-1 px-1.5 pb-1.5">
+                    <select
+                      value={currentProvider}
+                      onChange={(e) => setSavedProvider(e.target.value as ProviderId)}
+                      aria-label={t("ai.provider")}
+                      className="rounded-md bg-transparent px-1.5 py-1 text-xs text-muted hover:bg-surface-3 hover:text-fg"
+                    >
+                      {installed.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {PROVIDER_LABELS[p.id]}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      value={model}
+                      onChange={(e) => setChosenModels({ ...chosenModels, [currentProvider]: e.target.value })}
+                      aria-label={t("ai.model")}
+                      disabled={modelOptions.length <= 1}
+                      className="min-w-0 flex-1 max-w-[14rem] truncate rounded-md bg-transparent px-1.5 py-1 text-xs text-muted hover:bg-surface-3 hover:text-fg disabled:opacity-60 disabled:hover:bg-transparent"
+                    >
+                      {(modelOptions.length ? modelOptions : [{ id: "", label: "" }]).map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.id ? m.label : t("ai.modelDefault")}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="flex-1" />
+                    <button
+                      type="button"
+                      onClick={() => fileRef.current?.click()}
+                      aria-label={t("ai.attach")}
+                      title={t("ai.attach")}
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:text-fg hover:bg-surface-3"
+                    >
+                      <ImagePlus className="h-4 w-4" />
+                    </button>
+                    <input
+                      ref={fileRef}
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      className="hidden"
+                      onChange={(e) => {
+                        const files = Array.from(e.target.files ?? []);
+                        e.target.value = "";
+                        void addImages(files);
+                      }}
+                    />
+                    {send.isPending ? (
+                      <button
+                        type="button"
+                        onClick={stop}
+                        aria-label={t("ai.stop")}
+                        title={t("ai.stop")}
+                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-fg px-3 text-sm text-bg hover:opacity-90"
+                      >
+                        <Square className="h-3.5 w-3.5 fill-current" />
+                        <span className="hidden sm:inline">{t("ai.stop")}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={sendNow}
+                        disabled={!question.trim() || imagesBlocked}
+                        aria-label={t("ai.send")}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-fg text-bg disabled:opacity-40"
+                      >
+                        <Send className="h-4 w-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {lightbox && (
+              <div
+                className="absolute inset-0 z-40 flex cursor-zoom-out items-center justify-center bg-black/85 p-4"
+                onClick={() => setLightbox(null)}
+              >
+                <img src={lightbox} alt="" className="max-h-full max-w-full rounded-md bg-white object-contain" />
+                <button
+                  type="button"
+                  aria-label={t("ai.close")}
+                  className="absolute right-3 top-3 inline-flex h-9 w-9 items-center justify-center rounded-full bg-black/60 text-white hover:bg-black/80"
+                  onClick={() => setLightbox(null)}
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            )}
           </section>
         </div>
       )}
@@ -681,19 +1210,100 @@ export function AskAi() {
   );
 }
 
-function Message({ m, localImages }: { m: ChatMessage; localImages?: PastedImage[] }) {
+/** Small buttons under a message (copy, edit, regenerate): shown on hover, always on touch screens. */
+function Actions({ children, align = "start" }: { children: React.ReactNode; align?: "start" | "end" }) {
+  return (
+    <div
+      data-noprint
+      className={cn(
+        "flex items-center gap-0.5 opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100",
+        align === "end" && "justify-end"
+      )}
+    >
+      {children}
+    </div>
+  );
+}
+
+function ActionBtn({
+  label,
+  onClick,
+  children,
+}: {
+  label: string;
+  onClick: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={label}
+      title={label}
+      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted hover:bg-surface-2 hover:text-fg"
+    >
+      {children}
+    </button>
+  );
+}
+
+/** "File · page 12": opens the file in the viewer at that page. */
+function SourceLink({
+  ctx,
+  onOpenPage,
+}: {
+  ctx: NonNullable<ChatMessage["context"]>;
+  onOpenPage: (path: string, page?: number) => void;
+}) {
   const { t } = useTranslation();
+  const name = ctx.path!.split("/").pop();
+  const label = `${t("ai.file", { name })}${ctx.page ? ` · ${t("ai.page")} ${ctx.page}` : ""}`;
+  return (
+    <button
+      type="button"
+      data-noprint
+      onClick={() => onOpenPage(ctx.path!, ctx.page)}
+      title={t("ai.openFile")}
+      className="max-w-full truncate text-left text-[11px] text-muted underline decoration-dotted underline-offset-2 hover:text-fg"
+    >
+      {label}
+    </button>
+  );
+}
+
+function Message({
+  m,
+  localImages,
+  source,
+  copied,
+  onCopy,
+  onEdit,
+  onRegenerate,
+  onImage,
+  onOpenPage,
+}: {
+  m: ChatMessage;
+  localImages?: PastedImage[];
+  source?: ChatMessage["context"];
+  copied?: boolean;
+  onCopy?: () => void;
+  onEdit?: () => void;
+  onRegenerate?: () => void;
+  onImage: (url: string) => void;
+  onOpenPage: (path: string, page?: number) => void;
+}) {
+  const { t } = useTranslation();
+  const copyBtn = onCopy && (
+    <ActionBtn label={copied ? t("ai.copied") : t("ai.copy")} onClick={onCopy}>
+      {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+    </ActionBtn>
+  );
   if (m.role === "user") {
     const ctx = m.context;
     return (
-      <div className="flex flex-col gap-1.5 items-end">
+      <div className="group/msg flex flex-col gap-1.5 items-end">
         <span className="text-[11px] text-muted">{m.author_name ?? t("ai.you")}</span>
-        {ctx?.path && (
-          <span className="text-[11px] text-muted truncate max-w-full">
-            {t("ai.file", { name: ctx.path.split("/").pop() })}
-            {ctx.page ? ` · ${t("ai.page")} ${ctx.page}` : ""}
-          </span>
-        )}
+        {ctx?.path && <SourceLink ctx={ctx} onOpenPage={onOpenPage} />}
         {ctx?.selection && (
           <blockquote className="max-w-[90%] border-r-2 border-border pr-2 text-xs text-muted line-clamp-3 whitespace-pre-wrap text-right">
             {ctx.selection}
@@ -702,54 +1312,89 @@ function Message({ m, localImages }: { m: ChatMessage; localImages?: PastedImage
         {(m.images.length > 0 || (localImages?.length ?? 0) > 0) && (
           <div className="flex flex-wrap justify-end gap-2">
             {m.images.map((id) => (
-              <a key={id} href={`/api/ai/images/${id}`} target="_blank" rel="noopener noreferrer">
+              <button key={id} type="button" onClick={() => onImage(`${API_BASE}/api/ai/images/${id}`)} className="cursor-zoom-in">
                 <img
-                  src={`/api/ai/images/${id}`}
+                  src={`${API_BASE}/api/ai/images/${id}`}
                   alt=""
-                  className="max-h-40 max-w-[12rem] rounded-md border border-border/60 object-contain"
+                  className="max-h-40 max-w-[12rem] rounded-md border border-border/60 bg-white object-contain"
                 />
-              </a>
+              </button>
             ))}
             {localImages?.map((img) => (
               <img
                 key={img.url}
                 src={img.url}
                 alt=""
-                className="max-h-40 max-w-[12rem] rounded-md border border-border/60 object-contain opacity-70"
+                className="max-h-40 max-w-[12rem] rounded-md border border-border/60 bg-white object-contain opacity-70"
               />
             ))}
           </div>
         )}
-        <div className="max-w-[90%] rounded-2xl rounded-tr-sm bg-surface-2 px-3.5 py-2 text-[15px] leading-relaxed whitespace-pre-wrap">
+        <div
+          style={{ fontSize: "calc(15px * var(--ai-fs, 1))" }}
+          className="max-w-[90%] rounded-2xl rounded-tr-sm bg-surface-2 px-3.5 py-2 leading-relaxed whitespace-pre-wrap"
+        >
           {m.content}
         </div>
+        {m.id !== -1 && (
+          <Actions align="end">
+            {copyBtn}
+            {onEdit && (
+              <ActionBtn label={t("ai.edit")} onClick={onEdit}>
+                <Pencil className="h-3.5 w-3.5" />
+              </ActionBtn>
+            )}
+          </Actions>
+        )}
       </div>
     );
   }
   if (m.role === "error") {
-    return <p className="text-sm text-critical whitespace-pre-wrap">{m.content}</p>;
+    return (
+      <div className="group/msg flex flex-col gap-1">
+        <p className="text-sm text-critical whitespace-pre-wrap">{m.content}</p>
+        {onRegenerate && (
+          <Actions>
+            <ActionBtn label={t("ai.regenerate")} onClick={onRegenerate}>
+              <RefreshCw className="h-3.5 w-3.5" />
+            </ActionBtn>
+          </Actions>
+        )}
+      </div>
+    );
   }
   const u = m.usage;
   return (
-    <div className="flex flex-col gap-1">
+    <div className="group/msg flex flex-col gap-1">
       <span className="text-[11px] text-muted">
         {m.provider ? PROVIDER_LABELS[m.provider] : "AI"}
         {u?.model ? ` · ${u.model}` : m.model ? ` · ${m.model}` : ""}
       </span>
       <Markdown text={m.content} />
-      {u && (
-        <span
-          className="text-[11px] text-muted tnum"
-          title={t("ai.tokensDetail", {
-            input: u.input.toLocaleString(),
-            cached: u.cache_read.toLocaleString(),
-            output: u.output.toLocaleString(),
-            thinking: u.thinking.toLocaleString(),
-          })}
-        >
-          {t("ai.tokens", { input: fmtTokens(u.input), output: fmtTokens(u.output) })}
-        </span>
-      )}
+      {source?.path && <SourceLink ctx={source} onOpenPage={onOpenPage} />}
+      <div className="flex flex-wrap items-center gap-x-2">
+        {u && (
+          <span
+            className="text-[11px] text-muted tnum"
+            title={t("ai.tokensDetail", {
+              input: u.input.toLocaleString(),
+              cached: u.cache_read.toLocaleString(),
+              output: u.output.toLocaleString(),
+              thinking: u.thinking.toLocaleString(),
+            })}
+          >
+            {t("ai.tokens", { input: fmtTokens(u.input), output: fmtTokens(u.output) })}
+          </span>
+        )}
+        <Actions>
+          {copyBtn}
+          {onRegenerate && (
+            <ActionBtn label={t("ai.regenerate")} onClick={onRegenerate}>
+              <RefreshCw className="h-3.5 w-3.5" />
+            </ActionBtn>
+          )}
+        </Actions>
+      </div>
     </div>
   );
 }

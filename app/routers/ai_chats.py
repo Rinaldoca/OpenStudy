@@ -4,7 +4,7 @@ Every account with AI access (storage.ai_access) sees and can continue every
 chat: one common list for the people sharing this instance's AI
 subscriptions. Tables: migrations/20261120000001_ai_chats.sql.
 
-  GET    /api/ai/chats                  list (newest first)
+  GET    /api/ai/chats[?q=]             list (newest first); q filters by title/message text
   POST   /api/ai/chats                  {title?} → new chat
   GET    /api/ai/chats/{id}             chat + messages
   PATCH  /api/ai/chats/{id}             {title}
@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
@@ -42,7 +42,11 @@ PENDING_FOR = timedelta(seconds=ai_cli.TIMEOUT_S + 60)
 
 FORMAT_NOTE = (
     "Format the answer in Markdown (headings, **bold**, lists, tables, code blocks where useful). "
-    "Write all math in LaTeX: $...$ inline and $$...$$ on its own lines for display formulas."
+    "Write all math in LaTeX: $...$ inline and $$...$$ on its own lines for display formulas. "
+    "The chat draws pictures, so when one helps, include it instead of describing it: "
+    "diagrams (automata, graphs, trees, flowcharts) as a ```mermaid code block; "
+    "function plots and other drawings as a ```svg code block holding one complete <svg> with a viewBox, "
+    "labelled axes and dark strokes on a white background (no scripts, no external images)."
 )
 
 
@@ -59,13 +63,24 @@ async def _chat_or_404(chat_id: UUID) -> dict[str, Any]:
 
 
 @router.get("/chats")
-async def list_chats(user: User = Depends(require_user)) -> list[dict[str, Any]]:
+async def list_chats(q: str = Query("", max_length=100), user: User = Depends(require_user)) -> list[dict[str, Any]]:
+    """Newest first. `q`: only chats whose title or any message contains it."""
     _require_ai(user)
+    term = q.strip()
+    where, args = "", ()
+    if term:
+        escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{escaped}%"
+        where = """WHERE c.title ILIKE %s OR EXISTS (
+                       SELECT 1 FROM ai_chat_messages s WHERE s.chat_id = c.id AND s.content ILIKE %s)"""
+        args = (like, like)
     return await db.fetch(
-        """SELECT c.id, c.title, c.updated_at, u.display_name AS created_by_name,
+        f"""SELECT c.id, c.title, c.updated_at, u.display_name AS created_by_name,
                   (SELECT count(*) FROM ai_chat_messages m WHERE m.chat_id = c.id) AS messages
            FROM ai_chats c LEFT JOIN users u ON u.id = c.created_by
-           ORDER BY c.updated_at DESC LIMIT 200"""
+           {where}
+           ORDER BY c.updated_at DESC LIMIT 200""",
+        *args,
     )
 
 
@@ -175,6 +190,12 @@ def build_prompt(history: list[dict[str, Any]], material: Optional[str], ctx: di
         parts.append(f'<material file="{ctx.get("path")}"{where}>\n{material}\n</material>')
     if ctx.get("selection"):
         parts.append(f"<selected_text>\n{ctx['selection']}\n</selected_text>")
+        parts.append(
+            "The selected text was copied out of a PDF or web page, so math in it can be misread: "
+            "minus and plus signs, ±, ≤ ≥, fraction bars, exponents and subscripts may be lost or wrong. "
+            "If an image of the selection is attached, or the page text in <material> shows the formula "
+            "differently, trust those over the selected text."
+        )
     turns = [m for m in history if m["role"] in ("user", "assistant")][-_HISTORY_TURNS:]
     for m in turns:
         if m["role"] == "user":
