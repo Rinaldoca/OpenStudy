@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useContext, useEffect, useRef, useState } from "react";
 import { Check, Code2, Copy, Shapes } from "lucide-react";
 import type { ExtraProps } from "react-markdown";
 
 type Element = NonNullable<ExtraProps["node"]>;
 import { useTranslation } from "react-i18next";
 import { copyText } from "@/lib/clipboard";
+import { OpenFigureContext } from "@/lib/figure-viewer";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -92,33 +93,36 @@ function mermaidTheme() {
 
 const SVG_START = /^\s*(<\?xml[^>]*>\s*)?<svg[\s>]/i;
 
-/** A drawing (mermaid diagram or SVG) on a white card, with a switch to its source. */
+// Rendered diagrams, by theme + source. Answers re-render whenever the chat is
+// polled; with the cache a diagram never goes back to the loading placeholder.
+const drawn = new Map<string, string>();
+
+/** A drawing (mermaid diagram or SVG): click to enlarge, with a switch to its source. */
 function Figure({ kind, code }: { kind: "mermaid" | "svg"; code: string }) {
   const { t } = useTranslation();
-  const [svg, setSvg] = useState<string | null>(null);
+  const openFigure = useContext(OpenFigureContext);
+  const [theme] = useState(() => (kind === "mermaid" ? mermaidTheme() : null));
+  const key = theme ? `${theme.theme}|${theme.themeVariables.background}|${code}` : "";
+  const [svg, setSvg] = useState<string | null>(() => drawn.get(key) ?? null);
   const [failed, setFailed] = useState(false);
   const [source, setSource] = useState(false);
 
   useEffect(() => {
-    if (kind !== "mermaid") return;
+    if (!theme || drawn.has(key)) return;
     let cancelled = false;
     (async () => {
       const mermaid = await loadMermaid();
       // Drawn in the app's own colours (light or dark), not a white sheet.
-      mermaid.initialize({
-        startOnLoad: false,
-        securityLevel: "strict",
-        ...mermaidTheme(),
-        fontFamily: "inherit",
-      });
+      mermaid.initialize({ startOnLoad: false, securityLevel: "strict", ...theme, fontFamily: "inherit" });
       if (!(await mermaid.parse(code, { suppressErrors: true }))) throw new Error("invalid diagram");
       const out = await mermaid.render(`mmd-${Math.random().toString(36).slice(2)}`, code);
+      drawn.set(key, out.svg);
       if (!cancelled) setSvg(out.svg);
     })().catch(() => !cancelled && setFailed(true));
     return () => {
       cancelled = true;
     };
-  }, [kind, code]);
+  }, [theme, key, code]);
 
   if (failed || (kind === "svg" && !SVG_START.test(code))) {
     return (
@@ -130,6 +134,8 @@ function Figure({ kind, code }: { kind: "mermaid" | "svg"; code: string }) {
       </>
     );
   }
+  const svgSrc = kind === "svg" ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(code.trim())}` : "";
+  const open = () => openFigure?.(kind === "svg" ? { src: svgSrc } : { svg: svg ?? "" });
   return (
     <div className="ai-figure">
       <button type="button" data-noprint className="ai-figure-toggle" onClick={() => setSource((v) => !v)}>
@@ -141,14 +147,30 @@ function Figure({ kind, code }: { kind: "mermaid" | "svg"; code: string }) {
           <code>{code}</code>
         </CodeBlock>
       ) : kind === "svg" ? (
-        <img className="ai-figure-body" alt="" src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(code.trim())}`} />
+        <button type="button" onClick={open} title={t("ai.enlarge")} className="ai-figure-open">
+          <img className="ai-figure-body" alt="" src={svgSrc} />
+        </button>
       ) : svg ? (
-        // mermaid sanitizes its own output (securityLevel "strict").
-        <div className="ai-figure-body ai-figure-themed" dangerouslySetInnerHTML={{ __html: svg }} />
+        <button type="button" onClick={open} title={t("ai.enlarge")} className="ai-figure-open">
+          {/* mermaid sanitizes its own output (securityLevel "strict"). */}
+          <div className="ai-figure-body ai-figure-themed" dangerouslySetInnerHTML={{ __html: svg }} />
+        </button>
       ) : (
         <div className="ai-figure-body ai-figure-themed h-24 animate-pulse" />
       )}
     </div>
+  );
+}
+
+/** A picture in an answer (Markdown image): click to enlarge. */
+function AnswerImage({ src, alt }: { src?: string; alt?: string }) {
+  const { t } = useTranslation();
+  const openFigure = useContext(OpenFigureContext);
+  if (!src) return null;
+  return (
+    <button type="button" onClick={() => openFigure?.({ src })} title={t("ai.enlarge")} className="ai-figure-open">
+      <img src={src} alt={alt ?? ""} className="max-w-full rounded-lg border border-border/60" />
+    </button>
   );
 }
 
@@ -162,23 +184,28 @@ function fence(node: Element | undefined): { lang: string; code: string } | null
   return { lang, code: text };
 }
 
-export function Markdown({ text }: { text: string }) {
+// Defined once: components created inside render are new types every render,
+// so React would throw away and rebuild every diagram on each poll (the flicker).
+const REMARK = [remarkGfm, remarkMath];
+const REHYPE: Parameters<typeof ReactMarkdown>[0]["rehypePlugins"] = [
+  [rehypeKatex, { throwOnError: false, strict: "ignore" }],
+];
+const COMPONENTS: Parameters<typeof ReactMarkdown>[0]["components"] = {
+  a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+  img: ({ src, alt }) => <AnswerImage src={typeof src === "string" ? src : undefined} alt={alt} />,
+  pre: ({ node, children }) => {
+    const f = fence(node);
+    if (f && (f.lang === "mermaid" || f.lang === "svg")) return <Figure kind={f.lang} code={f.code} />;
+    return <CodeBlock>{children}</CodeBlock>;
+  },
+};
+
+export const Markdown = memo(function Markdown({ text }: { text: string }) {
   return (
     <div className="ai-md">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: "ignore" }]]}
-        components={{
-          a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
-          pre: ({ node, children }) => {
-            const f = fence(node);
-            if (f && (f.lang === "mermaid" || f.lang === "svg")) return <Figure kind={f.lang} code={f.code} />;
-            return <CodeBlock>{children}</CodeBlock>;
-          },
-        }}
-      >
+      <ReactMarkdown remarkPlugins={REMARK} rehypePlugins={REHYPE} components={COMPONENTS}>
         {normalizeMath(text)}
       </ReactMarkdown>
     </div>
   );
-}
+});

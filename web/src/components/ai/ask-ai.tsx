@@ -60,6 +60,7 @@ import { useOpenFiles } from "@/lib/open-files";
 import { fmtDateShort } from "@/lib/time";
 import { cn } from "@/lib/cn";
 import { copyText } from "@/lib/clipboard";
+import { OpenFigureContext, type FigureView } from "@/lib/figure-viewer";
 import { Markdown } from "./markdown";
 
 /* Ask AI (Claude / Gemini via the AI CLIs of the computer hosting OpenStudy)
@@ -156,7 +157,8 @@ export function AskAi() {
   const [search, setSearch] = useState("");
   const [renaming, setRenaming] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
-  const [lightbox, setLightbox] = useState<string | null>(null);
+  const [lightbox, setLightboxRaw] = useState<FigureView | null>(null);
+  const [lightboxFull, setLightboxFull] = useState(false);
   const [menu, setMenu] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
   const [stopped, setStopped] = useState(false);
@@ -276,56 +278,20 @@ export function AskAi() {
     el.style.height = `${Math.min(el.scrollHeight + 2, 224)}px`;
   }, [question, shown, maximized, fontScale]);
 
-  // Pinching the trackpad (= Ctrl + wheel in Chrome/Firefox, gesture events in
-  // Safari) or Ctrl + mouse wheel over the chat zooms its text smoothly. A pinch
-  // sends dozens of tiny events: each scales by its own amount, and the size is
-  // applied straight to the panel's CSS variable while you pinch (no re-render
-  // of every answer per event), then saved once you stop.
-  const fsLive = useRef(fontScale);
-  const fsCommit = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const saveFs = useRef(setFontScale);
+  // Pinch and Ctrl +/- are left to the browser (your own page zoom); the
+  // panel's text size is only changed from its "more" menu.
+
+  // Esc closes the enlarged picture wherever focus is.
   useEffect(() => {
-    saveFs.current = setFontScale;
-  });
-  useEffect(() => {
-    fsLive.current = fontScale;
-  }, [fontScale]);
-  useEffect(() => {
-    const el = logRef.current?.parentElement;
-    const panel = panelRef.current;
-    if (!el || !panel || !shown) return;
-    const apply = (v: number) => {
-      const next = Math.max(FS_MIN, Math.min(FS_MAX, v));
-      fsLive.current = next;
-      panel.style.setProperty("--ai-fs", String(next));
-      clearTimeout(fsCommit.current);
-      fsCommit.current = setTimeout(() => saveFs.current(Math.round(next * 100) / 100), 200);
+    if (!lightbox) return;
+    const h = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      setLightboxRaw(null);
     };
-    const onWheel = (e: WheelEvent) => {
-      if (!(e.ctrlKey || e.metaKey)) return;
-      e.preventDefault();
-      // Trackpads: small deltas (a few px); a mouse notch: ~100 → capped at about ±15%.
-      const d = Math.max(-20, Math.min(20, e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY));
-      apply(fsLive.current * Math.exp(-d * 0.007));
-    };
-    let gestureStart = fsLive.current;
-    const onGestureStart = (e: Event) => {
-      e.preventDefault();
-      gestureStart = fsLive.current;
-    };
-    const onGestureChange = (e: Event) => {
-      e.preventDefault();
-      apply(gestureStart * ((e as Event & { scale?: number }).scale ?? 1));
-    };
-    el.addEventListener("wheel", onWheel, { passive: false });
-    el.addEventListener("gesturestart", onGestureStart);
-    el.addEventListener("gesturechange", onGestureChange);
-    return () => {
-      el.removeEventListener("wheel", onWheel);
-      el.removeEventListener("gesturestart", onGestureStart);
-      el.removeEventListener("gesturechange", onGestureChange);
-    };
-  }, [shown, maximized]);
+    window.addEventListener("keydown", h, true);
+    return () => window.removeEventListener("keydown", h, true);
+  }, [lightbox]);
 
   // Floating "Ask AI" button next to selected text.
   useEffect(() => {
@@ -511,25 +477,21 @@ export function AskAi() {
     window.addEventListener("pointerup", up);
   }
 
+  function setLightbox(f: FigureView | null) {
+    setLightboxFull(false);
+    setLightboxRaw(f);
+  }
+  const openImage = (src: string) => setLightbox({ src });
+
   const zoomBy = (d: number) => setFontScale(clampFs(fontScale + d));
 
   function onPanelKey(e: React.KeyboardEvent) {
-    const mod = e.ctrlKey || e.metaKey;
     if (e.key === "Escape" && (e.target as HTMLElement).tagName !== "SELECT") {
       e.nativeEvent.stopPropagation(); // don't also close the file viewer underneath
       if (lightbox) setLightbox(null);
       else if (menu) setMenu(false);
       else if (maximized) setMaximized(false);
       else setOpen(false);
-    } else if (mod && (e.key === "+" || e.key === "=")) {
-      e.preventDefault();
-      zoomBy(0.1);
-    } else if (mod && (e.key === "-" || e.key === "_")) {
-      e.preventDefault();
-      zoomBy(-0.1);
-    } else if (mod && e.key === "0") {
-      e.preventDefault();
-      setFontScale(1);
     }
   }
 
@@ -988,6 +950,7 @@ export function AskAi() {
                   if (bottom !== atBottom) setAtBottom(bottom);
                 }}
               >
+                <OpenFigureContext.Provider value={setLightbox}>
                 <div ref={logRef} className={cn("flex flex-col gap-7", column)}>
                   {!activeId && !sending && (
                     <div className="flex flex-col items-start gap-3 pt-2">
@@ -1030,7 +993,7 @@ export function AskAi() {
                             ? () => void regenerate(prev)
                             : undefined
                         }
-                        onImage={setLightbox}
+                        onImage={openImage}
                         onOpenPage={showPage}
                       />
                     );
@@ -1049,7 +1012,7 @@ export function AskAi() {
                         images: [],
                       }}
                       localImages={sending.images}
-                      onImage={setLightbox}
+                      onImage={openImage}
                       onOpenPage={showPage}
                     />
                   )}
@@ -1068,6 +1031,7 @@ export function AskAi() {
                   {sendError && <p className="text-sm text-critical">{sendError}</p>}
                   <div ref={endRef} />
                 </div>
+                </OpenFigureContext.Provider>
               </div>
             </div>
 
@@ -1119,7 +1083,7 @@ export function AskAi() {
                           src={img.url}
                           alt=""
                           title={img.snap ? t("ai.selectionPicture") : undefined}
-                          onClick={() => setLightbox(img.url)}
+                          onClick={() => openImage(img.url)}
                           className={cn(
                             "h-16 max-w-[10rem] cursor-zoom-in rounded-md border border-border/60 bg-white",
                             img.snap ? "w-auto object-contain" : "w-16 object-cover"
@@ -1247,18 +1211,56 @@ export function AskAi() {
             </div>
 
             {lightbox && (
+              // The whole window, not just the panel: diagrams and pictures need the room.
+              // Click the picture to switch between fitting the screen and its full size
+              // (then scroll around it); click outside, × or Esc to close.
               <div
-                className="absolute inset-0 z-40 flex cursor-zoom-out items-center justify-center bg-black/85 p-4"
+                role="dialog"
+                aria-modal="true"
+                className={cn(
+                  "fixed inset-0 z-[80] overflow-auto bg-black/85 animate-in fade-in-0 duration-150",
+                  lightboxFull ? "p-6" : "flex items-center justify-center p-6"
+                )}
                 onClick={() => setLightbox(null)}
               >
-                <img src={lightbox} alt="" className="max-h-full max-w-full rounded-md bg-white object-contain" />
+                <div
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setLightboxFull((v) => !v);
+                  }}
+                  className={cn(
+                    "mx-auto rounded-lg",
+                    lightboxFull ? "w-max cursor-zoom-out" : "cursor-zoom-in",
+                    "svg" in lightbox ? "ai-figure-themed border border-border/60 p-5" : "bg-white"
+                  )}
+                >
+                  {"svg" in lightbox ? (
+                    // mermaid's own sanitized output, drawn large.
+                    <div
+                      className={cn("ai-lightbox-svg", lightboxFull && "ai-lightbox-svg-full")}
+                      dangerouslySetInnerHTML={{ __html: lightbox.svg }}
+                    />
+                  ) : (
+                    <img
+                      src={lightbox.src}
+                      alt=""
+                      className={cn(
+                        "block rounded-lg",
+                        lightboxFull ? "max-w-none" : "max-h-[calc(100dvh-3rem)] max-w-[calc(100vw-3rem)] object-contain",
+                        // An SVG has no natural size: give it one so "full size" is large.
+                        lightbox.src.startsWith("data:image/svg") && (lightboxFull ? "w-[1600px]" : "min-w-[min(900px,calc(100vw-3rem))]")
+                      )}
+                    />
+                  )}
+                </div>
                 <button
                   type="button"
                   aria-label={t("ai.close")}
-                  className="absolute right-3 top-3 inline-flex h-9 w-9 items-center justify-center rounded-full bg-black/60 text-white hover:bg-black/80"
+                  title={`${t("ai.close")} (Esc)`}
+                  className="fixed right-4 top-4 inline-flex h-10 w-10 items-center justify-center rounded-full bg-black/70 text-white hover:bg-black"
                   onClick={() => setLightbox(null)}
                 >
-                  <X className="h-4 w-4" />
+                  <X className="h-5 w-5" />
                 </button>
               </div>
             )}

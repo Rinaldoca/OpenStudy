@@ -397,6 +397,12 @@ img.ai-figure-body { height: auto; margin: 0 auto; }
 .ai-figure:hover .ai-figure-toggle, .ai-figure-toggle:focus-visible { opacity: 1; }
 @media (hover: none) { .ai-figure-toggle { opacity: 1; } }
 .ai-figure:has(> .ai-code) .ai-figure-toggle { right: 40px; }
+/* Drawings and pictures in answers open enlarged on click. */
+.ai-figure-open { display: block; width: 100%; padding: 0; border: 0; background: none; cursor: zoom-in; text-align: inherit; }
+.ai-figure-open:hover .ai-figure-body, .ai-figure-open:focus-visible .ai-figure-body { border-color: var(--border-strong); }
+/* The enlarged diagram: fills the screen, or (full) is drawn at 2x its own size. */
+.ai-lightbox-svg svg { display: block; width: min(1400px, calc(100vw - 6rem)) !important; max-width: none !important; height: auto; max-height: calc(100dvh - 6rem); }
+.ai-lightbox-svg-full svg { width: 2400px !important; max-height: none; }
 .ai-md > :first-child { margin-top: 0; }
 .ai-md > :last-child { margin-bottom: 0; }
 .ai-md p, .ai-md ul, .ai-md ol, .ai-md pre, .ai-md table, .ai-md blockquote { margin: 0.6em 0; }

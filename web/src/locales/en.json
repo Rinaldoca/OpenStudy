@@ -900,7 +900,8 @@
     "more": "More",
     "textSize": "Text size",
     "pageShort": "p. {{page}}",
-    "placeholderHint": "Enter to send, Shift+Enter for a new line. Paste or drop images."
+    "placeholderHint": "Enter to send, Shift+Enter for a new line. Paste or drop images.",
+    "enlarge": "Click to enlarge"
   },
   "quiz": {
     "title": "Quiz",

@@ -900,7 +900,8 @@
     "more": "Mehr",
     "textSize": "Schriftgröße",
     "pageShort": "S. {{page}}",
-    "placeholderHint": "Enter zum Senden, Shift+Enter für eine neue Zeile. Bilder einfügen oder hineinziehen."
+    "placeholderHint": "Enter zum Senden, Shift+Enter für eine neue Zeile. Bilder einfügen oder hineinziehen.",
+    "enlarge": "Zum Vergrößern klicken"
   },
   "quiz": {
     "title": "Quiz",
