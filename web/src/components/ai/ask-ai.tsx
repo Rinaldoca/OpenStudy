@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowDown,
   Check,
   Copy,
@@ -9,7 +10,9 @@ import {
   ImagePlus,
   Loader2,
   Maximize2,
+  Minus,
   Minimize2,
+  MoreHorizontal,
   PanelLeft,
   Pencil,
   Plus,
@@ -19,10 +22,9 @@ import {
   Send,
   Sparkles,
   Square,
+  SquarePen,
   Trash2,
   X,
-  ZoomIn,
-  ZoomOut,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
@@ -155,7 +157,7 @@ export function AskAi() {
   const [renaming, setRenaming] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<string | null>(null);
-  const [exportMenu, setExportMenu] = useState(false);
+  const [menu, setMenu] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
   const [stopped, setStopped] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
@@ -274,18 +276,56 @@ export function AskAi() {
     el.style.height = `${Math.min(el.scrollHeight + 2, 224)}px`;
   }, [question, shown, maximized, fontScale]);
 
-  // Ctrl + mouse wheel over the chat zooms its text (not the whole page).
+  // Pinching the trackpad (= Ctrl + wheel in Chrome/Firefox, gesture events in
+  // Safari) or Ctrl + mouse wheel over the chat zooms its text smoothly. A pinch
+  // sends dozens of tiny events: each scales by its own amount, and the size is
+  // applied straight to the panel's CSS variable while you pinch (no re-render
+  // of every answer per event), then saved once you stop.
+  const fsLive = useRef(fontScale);
+  const fsCommit = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const saveFs = useRef(setFontScale);
+  useEffect(() => {
+    saveFs.current = setFontScale;
+  });
+  useEffect(() => {
+    fsLive.current = fontScale;
+  }, [fontScale]);
   useEffect(() => {
     const el = logRef.current?.parentElement;
-    if (!el || !shown) return;
-    const h = (e: WheelEvent) => {
+    const panel = panelRef.current;
+    if (!el || !panel || !shown) return;
+    const apply = (v: number) => {
+      const next = Math.max(FS_MIN, Math.min(FS_MAX, v));
+      fsLive.current = next;
+      panel.style.setProperty("--ai-fs", String(next));
+      clearTimeout(fsCommit.current);
+      fsCommit.current = setTimeout(() => saveFs.current(Math.round(next * 100) / 100), 200);
+    };
+    const onWheel = (e: WheelEvent) => {
       if (!(e.ctrlKey || e.metaKey)) return;
       e.preventDefault();
-      setFontScale(clampFs(fontScale + (e.deltaY < 0 ? 0.1 : -0.1)));
+      // Trackpads: small deltas (a few px); a mouse notch: ~100 → capped at about ±15%.
+      const d = Math.max(-20, Math.min(20, e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY));
+      apply(fsLive.current * Math.exp(-d * 0.007));
     };
-    el.addEventListener("wheel", h, { passive: false });
-    return () => el.removeEventListener("wheel", h);
-  });
+    let gestureStart = fsLive.current;
+    const onGestureStart = (e: Event) => {
+      e.preventDefault();
+      gestureStart = fsLive.current;
+    };
+    const onGestureChange = (e: Event) => {
+      e.preventDefault();
+      apply(gestureStart * ((e as Event & { scale?: number }).scale ?? 1));
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    el.addEventListener("gesturestart", onGestureStart);
+    el.addEventListener("gesturechange", onGestureChange);
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("gesturestart", onGestureStart);
+      el.removeEventListener("gesturechange", onGestureChange);
+    };
+  }, [shown, maximized]);
 
   // Floating "Ask AI" button next to selected text.
   useEffect(() => {
@@ -478,7 +518,7 @@ export function AskAi() {
     if (e.key === "Escape" && (e.target as HTMLElement).tagName !== "SELECT") {
       e.nativeEvent.stopPropagation(); // don't also close the file viewer underneath
       if (lightbox) setLightbox(null);
-      else if (exportMenu) setExportMenu(false);
+      else if (menu) setMenu(false);
       else if (maximized) setMaximized(false);
       else setOpen(false);
     } else if (mod && (e.key === "+" || e.key === "=")) {
@@ -496,7 +536,7 @@ export function AskAi() {
   const chatTitle = (activeId && chat.data?.title) || t("ai.newChat");
 
   function downloadMarkdown() {
-    setExportMenu(false);
+    setMenu(false);
     const md = chatToMarkdown(chatTitle, messages, { you: t("ai.you"), ai: "AI" });
     const url = URL.createObjectURL(new Blob([md], { type: "text/markdown;charset=utf-8" }));
     const a = document.createElement("a");
@@ -510,7 +550,7 @@ export function AskAi() {
 
   /** The chat in a clean window, ready for the browser's print dialog (Save as PDF). */
   function printChat() {
-    setExportMenu(false);
+    setMenu(false);
     const log = logRef.current;
     if (!log) return;
     const w = window.open("", "_blank");
@@ -627,33 +667,44 @@ export function AskAi() {
             />
           )}
 
+          {sidebar && !wide && (
+            // Over the chat on narrow panels: dim it, tap outside to close.
+            <button
+              type="button"
+              aria-label={t("ai.toggleSidebar")}
+              onClick={() => setSidebar(false)}
+              className="absolute inset-0 z-[9] cursor-default bg-black/40 animate-in fade-in-0 duration-150"
+            />
+          )}
           {sidebar && (
             <aside
               className={cn(
-                "flex flex-col border-r border-border/60 bg-surface",
-                wide ? "w-56 shrink-0" : "absolute inset-y-0 left-0 z-10 w-64 max-w-[85%] shadow-xl"
+                "flex flex-col border-r border-border/60 bg-bg",
+                wide ? "w-60 shrink-0" : "absolute inset-y-0 left-0 z-10 w-64 max-w-[85%] shadow-2xl"
               )}
             >
-              <div className="flex items-center gap-2 px-3 py-3 border-b border-border/60">
-                <span className="text-sm font-semibold flex-1">{t("ai.chats")}</span>
+              <div className="flex h-[52px] shrink-0 items-center gap-1 border-b border-border/60 pl-4 pr-2">
+                <span className="flex-1 font-serif text-[16px] leading-tight">{t("ai.chats")}</span>
+                <button
+                  type="button"
+                  onClick={newChat}
+                  aria-label={t("ai.newChat")}
+                  title={t("ai.newChat")}
+                  className={iconBtn}
+                >
+                  <SquarePen className="h-4 w-4" />
+                </button>
                 <button
                   type="button"
                   onClick={() => setSidebar(false)}
                   aria-label={t("ai.toggleSidebar")}
-                  className="touch-target inline-flex items-center justify-center rounded-md text-muted hover:text-fg hover:bg-surface-2"
+                  title={t("ai.toggleSidebar")}
+                  className={iconBtn}
                 >
                   <PanelLeft className="h-4 w-4" />
                 </button>
               </div>
-              <button
-                type="button"
-                onClick={newChat}
-                className="mx-3 mt-3 mb-2 inline-flex items-center gap-2 rounded-md border border-border/60 bg-surface-2 hover:bg-surface-3 px-3 py-2 text-sm font-medium"
-              >
-                <Plus className="h-4 w-4" />
-                {t("ai.newChat")}
-              </button>
-              <div className="relative mx-3 mb-2">
+              <div className="relative mx-3 mt-3 mb-1">
                 <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                 <input
                   type="search"
@@ -799,7 +850,7 @@ export function AskAi() {
           )}
 
           <section className="relative flex-1 min-w-0 flex flex-col">
-            <div className="flex items-center gap-1 border-b border-border/60 px-3 py-2">
+            <div className="flex h-[52px] shrink-0 items-center gap-0.5 border-b border-border/60 px-2">
               {!sidebar && (
                 <button
                   type="button"
@@ -811,52 +862,23 @@ export function AskAi() {
                   <PanelLeft className="h-4 w-4" />
                 </button>
               )}
-              <Sparkles className="ml-1 h-4 w-4 shrink-0" />
-              <span className="ml-1 text-sm font-semibold flex-1 min-w-0 truncate">{chatTitle}</span>
+              <span className="ml-1.5 mr-2 flex-1 min-w-0 truncate font-serif text-[16px] leading-tight tracking-[-0.005em]">
+                {chatTitle}
+              </span>
               {chatTokens > 0 && (
-                <span className="hidden md:inline text-[11px] text-muted tnum shrink-0 mr-1" title={t("ai.chatTokensHint")}>
+                <span className="hidden md:inline text-[11px] text-muted tnum shrink-0 mr-1.5" title={t("ai.chatTokensHint")}>
                   {t("ai.chatTokens", { total: fmtTokens(chatTokens) })}
                 </span>
               )}
               <button
                 type="button"
-                onClick={() => zoomBy(-0.1)}
-                disabled={fontScale <= FS_MIN}
-                aria-label={t("ai.zoomOut")}
-                title={`${t("ai.zoomOut")} (Ctrl −)`}
-                className={iconBtn}
+                onClick={() => setMenu((v) => !v)}
+                aria-label={t("ai.more")}
+                aria-expanded={menu}
+                title={t("ai.more")}
+                className={cn(iconBtn, menu && "bg-surface-2 text-fg")}
               >
-                <ZoomOut className="h-4 w-4" />
-              </button>
-              {pct !== 100 && (
-                <button
-                  type="button"
-                  onClick={() => setFontScale(1)}
-                  title={t("ai.zoomReset")}
-                  className="text-[11px] text-muted hover:text-fg tnum w-9 shrink-0 text-center"
-                >
-                  {pct}%
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => zoomBy(0.1)}
-                disabled={fontScale >= FS_MAX}
-                aria-label={t("ai.zoomIn")}
-                title={`${t("ai.zoomIn")} (Ctrl +)`}
-                className={iconBtn}
-              >
-                <ZoomIn className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setExportMenu((v) => !v)}
-                disabled={!activeId || messages.length === 0}
-                aria-label={t("ai.export")}
-                title={t("ai.export")}
-                className={iconBtn}
-              >
-                <Download className="h-4 w-4" />
+                <MoreHorizontal className="h-4 w-4" />
               </button>
               <button
                 type="button"
@@ -867,9 +889,11 @@ export function AskAi() {
               >
                 {maximized ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
               </button>
-              <button type="button" onClick={newChat} aria-label={t("ai.newChat")} title={t("ai.newChat")} className={iconBtn}>
-                <Plus className="h-4 w-4" />
-              </button>
+              {!(sidebar && wide) && (
+                <button type="button" onClick={newChat} aria-label={t("ai.newChat")} title={t("ai.newChat")} className={iconBtn}>
+                  <SquarePen className="h-4 w-4" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setOpen(false)}
@@ -881,27 +905,61 @@ export function AskAi() {
               </button>
             </div>
 
-            {exportMenu && (
+            {menu && (
               <>
                 <button
                   type="button"
                   aria-label={t("ai.close")}
                   className="absolute inset-0 z-20 cursor-default"
-                  onClick={() => setExportMenu(false)}
+                  onClick={() => setMenu(false)}
                 />
-                <div className="absolute right-3 top-12 z-30 w-52 overflow-hidden rounded-md border border-border/60 bg-surface shadow-lg">
+                <div className="absolute right-2 top-[48px] z-30 w-60 overflow-hidden rounded-[var(--radius)] border border-border/60 bg-surface py-1 shadow-xl">
+                  <div className="flex items-center gap-1 px-3 py-1.5">
+                    <span className="flex-1 text-sm">{t("ai.textSize")}</span>
+                    <button
+                      type="button"
+                      onClick={() => zoomBy(-0.1)}
+                      disabled={fontScale <= FS_MIN}
+                      aria-label={t("ai.zoomOut")}
+                      title={`${t("ai.zoomOut")} (Ctrl −)`}
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border/60 text-muted hover:text-fg hover:bg-surface-2 disabled:opacity-40"
+                    >
+                      <Minus className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFontScale(1)}
+                      title={t("ai.zoomReset")}
+                      className="w-11 text-center text-xs tnum text-muted hover:text-fg"
+                    >
+                      {pct}%
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => zoomBy(0.1)}
+                      disabled={fontScale >= FS_MAX}
+                      aria-label={t("ai.zoomIn")}
+                      title={`${t("ai.zoomIn")} (Ctrl +)`}
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border/60 text-muted hover:text-fg hover:bg-surface-2 disabled:opacity-40"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <div className="my-1 border-t border-border/60" />
                   <button
                     type="button"
                     onClick={downloadMarkdown}
-                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-surface-2"
+                    disabled={!activeId || messages.length === 0}
+                    className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-surface-2 disabled:opacity-40 disabled:hover:bg-transparent"
                   >
-                    <FileText className="h-4 w-4 text-muted" />
+                    <Download className="h-4 w-4 text-muted" />
                     {t("ai.exportMd")}
                   </button>
                   <button
                     type="button"
                     onClick={printChat}
-                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-surface-2"
+                    disabled={!activeId || messages.length === 0}
+                    className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-surface-2 disabled:opacity-40 disabled:hover:bg-transparent"
                   >
                     <Printer className="h-4 w-4 text-muted" />
                     {t("ai.exportPdf")}
@@ -923,14 +981,14 @@ export function AskAi() {
                 </button>
               )}
               <div
-                className="flex-1 min-h-0 overflow-y-auto px-4 py-4"
+                className="flex-1 min-h-0 overflow-y-auto px-4 py-5 sm:px-5"
                 onScroll={(e) => {
                   const el = e.currentTarget;
                   const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
                   if (bottom !== atBottom) setAtBottom(bottom);
                 }}
               >
-                <div ref={logRef} className={cn("flex flex-col gap-5", column)}>
+                <div ref={logRef} className={cn("flex flex-col gap-7", column)}>
                   {!activeId && !sending && (
                     <div className="flex flex-col items-start gap-3 pt-2">
                       <span className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-surface-2">
@@ -1110,6 +1168,7 @@ export function AskAi() {
                     }}
                     rows={2}
                     placeholder={t("ai.placeholder")}
+                    title={t("ai.placeholderHint")}
                     className="block w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-[15px] outline-none placeholder:text-muted"
                   />
                   <div className="flex items-center gap-1 px-1.5 pb-1.5">
@@ -1130,7 +1189,7 @@ export function AskAi() {
                       onChange={(e) => setChosenModels({ ...chosenModels, [currentProvider]: e.target.value })}
                       aria-label={t("ai.model")}
                       disabled={modelOptions.length <= 1}
-                      className="min-w-0 flex-1 max-w-[14rem] truncate rounded-md bg-transparent px-1.5 py-1 text-xs text-muted hover:bg-surface-3 hover:text-fg disabled:opacity-60 disabled:hover:bg-transparent"
+                      className="min-w-0 max-w-[12rem] truncate rounded-md bg-transparent px-1.5 py-1 text-xs text-muted hover:bg-surface-3 hover:text-fg disabled:opacity-60 disabled:hover:bg-transparent"
                     >
                       {(modelOptions.length ? modelOptions : [{ id: "", label: "" }]).map((m) => (
                         <option key={m.id} value={m.id}>
@@ -1210,30 +1269,19 @@ export function AskAi() {
   );
 }
 
-/** Small buttons under a message (copy, edit, regenerate): shown on hover, always on touch screens. */
-function Actions({ children, align = "start" }: { children: React.ReactNode; align?: "start" | "end" }) {
+/** Small buttons next to a message (copy, edit, ask again): shown on hover, always on touch screens. */
+function Actions({ children }: { children: React.ReactNode }) {
   return (
     <div
       data-noprint
-      className={cn(
-        "flex items-center gap-0.5 opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100",
-        align === "end" && "justify-end"
-      )}
+      className="flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/msg:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100"
     >
       {children}
     </div>
   );
 }
 
-function ActionBtn({
-  label,
-  onClick,
-  children,
-}: {
-  label: string;
-  onClick: () => void;
-  children: React.ReactNode;
-}) {
+function ActionBtn({ label, onClick, children }: { label: string; onClick: () => void; children: React.ReactNode }) {
   return (
     <button
       type="button"
@@ -1247,7 +1295,7 @@ function ActionBtn({
   );
 }
 
-/** "File · page 12": opens the file in the viewer at that page. */
+/** "slides.pdf · p. 12" chip: opens the file in the viewer at that page. */
 function SourceLink({
   ctx,
   onOpenPage,
@@ -1257,19 +1305,21 @@ function SourceLink({
 }) {
   const { t } = useTranslation();
   const name = ctx.path!.split("/").pop();
-  const label = `${t("ai.file", { name })}${ctx.page ? ` · ${t("ai.page")} ${ctx.page}` : ""}`;
   return (
     <button
       type="button"
-      data-noprint
       onClick={() => onOpenPage(ctx.path!, ctx.page)}
-      title={t("ai.openFile")}
-      className="max-w-full truncate text-left text-[11px] text-muted underline decoration-dotted underline-offset-2 hover:text-fg"
+      title={`${t("ai.openFile")} — ${ctx.path}`}
+      className="inline-flex max-w-full items-center gap-1.5 self-start rounded-md border border-border/60 bg-surface/60 px-2 py-1 text-[12px] leading-none text-muted transition-colors hover:border-border-strong hover:text-fg"
     >
-      {label}
+      <FileText className="h-3.5 w-3.5 shrink-0" />
+      <span className="truncate">{name}</span>
+      {ctx.page ? <span className="shrink-0 tnum">· {t("ai.pageShort", { page: ctx.page })}</span> : null}
     </button>
   );
 }
+
+const bodySize = { fontSize: "calc(15px * var(--ai-fs, 1))" };
 
 function Message({
   m,
@@ -1298,102 +1348,119 @@ function Message({
       {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
     </ActionBtn>
   );
+  const regenBtn = onRegenerate && (
+    <ActionBtn label={t("ai.regenerate")} onClick={onRegenerate}>
+      <RefreshCw className="h-3.5 w-3.5" />
+    </ActionBtn>
+  );
+
   if (m.role === "user") {
     const ctx = m.context;
+    const hasImages = m.images.length > 0 || (localImages?.length ?? 0) > 0;
     return (
-      <div className="group/msg flex flex-col gap-1.5 items-end">
-        <span className="text-[11px] text-muted">{m.author_name ?? t("ai.you")}</span>
-        {ctx?.path && <SourceLink ctx={ctx} onOpenPage={onOpenPage} />}
-        {ctx?.selection && (
-          <blockquote className="max-w-[90%] border-r-2 border-border pr-2 text-xs text-muted line-clamp-3 whitespace-pre-wrap text-right">
-            {ctx.selection}
-          </blockquote>
-        )}
-        {(m.images.length > 0 || (localImages?.length ?? 0) > 0) && (
-          <div className="flex flex-wrap justify-end gap-2">
-            {m.images.map((id) => (
-              <button key={id} type="button" onClick={() => onImage(`${API_BASE}/api/ai/images/${id}`)} className="cursor-zoom-in">
+      <div className="group/msg flex flex-col items-end gap-1 pl-8">
+        <div className="flex max-w-full flex-col gap-2 rounded-2xl rounded-br-md bg-surface-2 px-3.5 py-2.5">
+          {ctx?.path && <SourceLink ctx={ctx} onOpenPage={onOpenPage} />}
+          {ctx?.selection && (
+            <blockquote className="border-l-2 border-border-strong pl-2.5 text-[13px] leading-snug text-muted line-clamp-4 whitespace-pre-wrap">
+              {ctx.selection}
+            </blockquote>
+          )}
+          {hasImages && (
+            <div className="flex flex-wrap gap-2">
+              {m.images.map((id) => (
+                <button key={id} type="button" onClick={() => onImage(`${API_BASE}/api/ai/images/${id}`)} className="cursor-zoom-in">
+                  <img
+                    src={`${API_BASE}/api/ai/images/${id}`}
+                    alt=""
+                    className="max-h-32 max-w-[11rem] rounded-lg border border-border/60 bg-white object-contain"
+                  />
+                </button>
+              ))}
+              {localImages?.map((img) => (
                 <img
-                  src={`${API_BASE}/api/ai/images/${id}`}
+                  key={img.url}
+                  src={img.url}
                   alt=""
-                  className="max-h-40 max-w-[12rem] rounded-md border border-border/60 bg-white object-contain"
+                  className="max-h-32 max-w-[11rem] rounded-lg border border-border/60 bg-white object-contain opacity-70"
                 />
-              </button>
-            ))}
-            {localImages?.map((img) => (
-              <img
-                key={img.url}
-                src={img.url}
-                alt=""
-                className="max-h-40 max-w-[12rem] rounded-md border border-border/60 bg-white object-contain opacity-70"
-              />
-            ))}
+              ))}
+            </div>
+          )}
+          <div style={bodySize} className="leading-relaxed whitespace-pre-wrap break-words">
+            {m.content}
           </div>
-        )}
-        <div
-          style={{ fontSize: "calc(15px * var(--ai-fs, 1))" }}
-          className="max-w-[90%] rounded-2xl rounded-tr-sm bg-surface-2 px-3.5 py-2 leading-relaxed whitespace-pre-wrap"
-        >
-          {m.content}
         </div>
-        {m.id !== -1 && (
-          <Actions align="end">
-            {copyBtn}
-            {onEdit && (
-              <ActionBtn label={t("ai.edit")} onClick={onEdit}>
-                <Pencil className="h-3.5 w-3.5" />
-              </ActionBtn>
-            )}
-          </Actions>
-        )}
+        <div className="flex items-center gap-1.5">
+          {m.id !== -1 && (
+            <Actions>
+              {copyBtn}
+              {onEdit && (
+                <ActionBtn label={t("ai.edit")} onClick={onEdit}>
+                  <Pencil className="h-3.5 w-3.5" />
+                </ActionBtn>
+              )}
+            </Actions>
+          )}
+          <span className="pr-1 text-[11px] text-muted">{m.author_name ?? t("ai.you")}</span>
+        </div>
       </div>
     );
   }
+
   if (m.role === "error") {
     return (
-      <div className="group/msg flex flex-col gap-1">
-        <p className="text-sm text-critical whitespace-pre-wrap">{m.content}</p>
-        {onRegenerate && (
-          <Actions>
-            <ActionBtn label={t("ai.regenerate")} onClick={onRegenerate}>
-              <RefreshCw className="h-3.5 w-3.5" />
-            </ActionBtn>
-          </Actions>
-        )}
+      <div className="group/msg flex gap-3">
+        <span className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-critical/15 text-critical">
+          <AlertTriangle className="h-3.5 w-3.5" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <p className="rounded-lg border border-critical/30 bg-critical/10 px-3 py-2 text-sm text-critical whitespace-pre-wrap">
+            {m.content}
+          </p>
+          {regenBtn && (
+            <div className="mt-1">
+              <Actions>{regenBtn}</Actions>
+            </div>
+          )}
+        </div>
       </div>
     );
   }
+
   const u = m.usage;
+  const modelName = u?.model || m.model;
   return (
-    <div className="group/msg flex flex-col gap-1">
-      <span className="text-[11px] text-muted">
-        {m.provider ? PROVIDER_LABELS[m.provider] : "AI"}
-        {u?.model ? ` · ${u.model}` : m.model ? ` · ${m.model}` : ""}
+    <div className="group/msg flex gap-3">
+      <span className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border/60 bg-surface-2">
+        <Sparkles className="h-3.5 w-3.5" />
       </span>
-      <Markdown text={m.content} />
-      {source?.path && <SourceLink ctx={source} onOpenPage={onOpenPage} />}
-      <div className="flex flex-wrap items-center gap-x-2">
-        {u && (
-          <span
-            className="text-[11px] text-muted tnum"
-            title={t("ai.tokensDetail", {
-              input: u.input.toLocaleString(),
-              cached: u.cache_read.toLocaleString(),
-              output: u.output.toLocaleString(),
-              thinking: u.thinking.toLocaleString(),
-            })}
-          >
-            {t("ai.tokens", { input: fmtTokens(u.input), output: fmtTokens(u.output) })}
-          </span>
-        )}
-        <Actions>
-          {copyBtn}
-          {onRegenerate && (
-            <ActionBtn label={t("ai.regenerate")} onClick={onRegenerate}>
-              <RefreshCw className="h-3.5 w-3.5" />
-            </ActionBtn>
+      <div className="min-w-0 flex-1 flex flex-col gap-1.5">
+        <div className="flex h-7 items-center gap-1.5 text-[12px]">
+          <span className="font-medium text-fg-dim">{m.provider ? PROVIDER_LABELS[m.provider] : "AI"}</span>
+          {modelName && <span className="truncate text-muted">{modelName}</span>}
+        </div>
+        <Markdown text={m.content} />
+        <div className="-ml-1.5 flex min-h-7 flex-wrap items-center gap-x-2 gap-y-1">
+          <Actions>
+            {copyBtn}
+            {regenBtn}
+          </Actions>
+          {source?.path && <SourceLink ctx={source} onOpenPage={onOpenPage} />}
+          {u && (
+            <span
+              className="text-[11px] text-subtle tnum"
+              title={t("ai.tokensDetail", {
+                input: u.input.toLocaleString(),
+                cached: u.cache_read.toLocaleString(),
+                output: u.output.toLocaleString(),
+                thinking: u.thinking.toLocaleString(),
+              })}
+            >
+              {t("ai.tokens", { input: fmtTokens(u.input), output: fmtTokens(u.output) })}
+            </span>
           )}
-        </Actions>
+        </div>
       </div>
     </div>
   );

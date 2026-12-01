@@ -829,7 +829,7 @@
     "page": "Seite",
     "pageAll": "alle",
     "thinking": "{{name}} denkt nach…",
-    "placeholder": "Frag etwas… Enter zum Senden, Shift+Enter für eine neue Zeile. Bilder mit ⌘V / Strg+V einfügen.",
+    "placeholder": "Frag irgendwas…",
     "send": "Senden",
     "settingsBody": "Stelle Fragen zu markiertem Text oder einer geöffneten Datei – mit den KI-Apps, in die du auf diesem Mac schon eingeloggt bist. Wähle deinen Standard:",
     "installed": "Installiert — nutzt dein eigenes Konto",
@@ -896,7 +896,11 @@
     "suggestSteps": "Löse es Schritt für Schritt",
     "suggestQuiz": "Frag mich dazu ab",
     "suggestSummary": "Fasse das Wichtigste zusammen",
-    "jumpLatest": "Zur neuesten Nachricht"
+    "jumpLatest": "Zur neuesten Nachricht",
+    "more": "Mehr",
+    "textSize": "Schriftgröße",
+    "pageShort": "S. {{page}}",
+    "placeholderHint": "Enter zum Senden, Shift+Enter für eine neue Zeile. Bilder einfügen oder hineinziehen."
   },
   "quiz": {
     "title": "Quiz",

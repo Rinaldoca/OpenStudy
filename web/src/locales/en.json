@@ -829,7 +829,7 @@
     "page": "Page",
     "pageAll": "all",
     "thinking": "{{name}} is thinking…",
-    "placeholder": "Ask anything… Enter to send, Shift+Enter for a new line. Paste images with ⌘V / Ctrl+V.",
+    "placeholder": "Ask anything…",
     "send": "Send",
     "settingsBody": "Ask questions about selected text or an open file using the AI apps you're already logged into on this Mac. Pick your default:",
     "installed": "Installed — uses your own account",
@@ -896,7 +896,11 @@
     "suggestSteps": "Solve it step by step",
     "suggestQuiz": "Quiz me on this",
     "suggestSummary": "Summarize the key points",
-    "jumpLatest": "Jump to latest"
+    "jumpLatest": "Jump to latest",
+    "more": "More",
+    "textSize": "Text size",
+    "pageShort": "p. {{page}}",
+    "placeholderHint": "Enter to send, Shift+Enter for a new line. Paste or drop images."
   },
   "quiz": {
     "title": "Quiz",

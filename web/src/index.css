@@ -387,13 +387,16 @@
 .ai-code-copy:hover { color: var(--fg); }
 /* Diagrams and plots: a white card in both themes (they're drawn for white paper). */
 .ai-figure { position: relative; margin: 0.8em 0; }
-.ai-figure-body { display: block; max-width: 100%; overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; background: #fff; padding: 12px; }
+.ai-figure-body { display: block; max-width: 100%; overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: #fff; padding: 14px; }
+/* Mermaid diagrams are drawn in the theme colours, so they sit on the theme surface. */
+.ai-figure-themed { background: var(--surface-2); }
 img.ai-figure-body { height: auto; margin: 0 auto; }
 .ai-figure-body svg { max-width: 100%; height: auto; margin: 0 auto; display: block; }
-.ai-figure-toggle { position: absolute; top: 6px; right: 6px; z-index: 1; display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; font-size: 11px; color: #555; background: rgb(255 255 255 / 0.9); border: 1px solid #ddd; opacity: 0; transition: opacity 0.12s; }
+.ai-figure-toggle { position: absolute; top: 8px; right: 8px; z-index: 1; display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 6px; font-size: 11px; color: var(--muted); background: var(--surface); border: 1px solid var(--border); opacity: 0; transition: opacity 0.12s; }
+.ai-figure-toggle:hover { color: var(--fg); }
 .ai-figure:hover .ai-figure-toggle, .ai-figure-toggle:focus-visible { opacity: 1; }
 @media (hover: none) { .ai-figure-toggle { opacity: 1; } }
-.ai-figure:has(> .ai-code) .ai-figure-toggle { color: var(--muted); background: var(--surface); border-color: var(--border); right: 40px; }
+.ai-figure:has(> .ai-code) .ai-figure-toggle { right: 40px; }
 .ai-md > :first-child { margin-top: 0; }
 .ai-md > :last-child { margin-bottom: 0; }
 .ai-md p, .ai-md ul, .ai-md ol, .ai-md pre, .ai-md table, .ai-md blockquote { margin: 0.6em 0; }

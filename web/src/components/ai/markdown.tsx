@@ -28,6 +28,9 @@ export function normalizeMath(text: string): string {
         : part
             .replace(/\\\[([\s\S]+?)\\\]/g, (_, m: string) => `\n$$\n${m.trim()}\n$$\n`)
             .replace(/\\\(([\s\S]+?)\\\)/g, (_, m: string) => `$${m.trim()}$`)
+            // A formula alone on its line as $$ … $$ is meant as a centred display
+            // formula, but remark-math only reads $$ as display on lines of their own.
+            .replace(/^[ \t]*\$\$([^\n$][^\n]*?)\$\$[ \t]*$/gm, (_, m: string) => `$$\n${m.trim()}\n$$`)
     )
     .join("");
 }
@@ -61,11 +64,30 @@ function CodeBlock({ children }: { children?: React.ReactNode }) {
 let mermaidReady: Promise<typeof import("mermaid").default> | null = null;
 function loadMermaid() {
   // Own chunk, only downloaded when an answer has a diagram.
-  mermaidReady ??= import("mermaid").then(({ default: m }) => {
-    m.initialize({ startOnLoad: false, theme: "neutral", securityLevel: "strict", fontFamily: "inherit" });
-    return m;
-  });
+  mermaidReady ??= import("mermaid").then(({ default: m }) => m);
   return mermaidReady;
+}
+
+/** A theme colour token as [r, g, b] (themes define them in oklch, which mermaid
+ *  can't read, so let the browser resolve it on a 1-pixel canvas). */
+function tokenRgb(name: string): [number, number, number] {
+  const c = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+  if (!c) return [0, 0, 0];
+  c.fillStyle = getComputedStyle(document.documentElement).getPropertyValue(name).trim() || "#000";
+  c.fillRect(0, 0, 1, 1);
+  const [r, g, b] = c.getImageData(0, 0, 1, 1).data;
+  return [r, g, b];
+}
+const hex = ([r, g, b]: [number, number, number]) => "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("");
+
+function mermaidTheme() {
+  const [r, g, b] = tokenRgb("--bg");
+  const dark = 0.299 * r + 0.587 * g + 0.114 * b < 128;
+  const card = hex(tokenRgb("--surface-2")); // the figure card behind the diagram
+  return {
+    theme: dark ? ("dark" as const) : ("neutral" as const),
+    themeVariables: { background: card, edgeLabelBackground: card, fontFamily: "inherit" },
+  };
 }
 
 const SVG_START = /^\s*(<\?xml[^>]*>\s*)?<svg[\s>]/i;
@@ -82,6 +104,13 @@ function Figure({ kind, code }: { kind: "mermaid" | "svg"; code: string }) {
     let cancelled = false;
     (async () => {
       const mermaid = await loadMermaid();
+      // Drawn in the app's own colours (light or dark), not a white sheet.
+      mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: "strict",
+        ...mermaidTheme(),
+        fontFamily: "inherit",
+      });
       if (!(await mermaid.parse(code, { suppressErrors: true }))) throw new Error("invalid diagram");
       const out = await mermaid.render(`mmd-${Math.random().toString(36).slice(2)}`, code);
       if (!cancelled) setSvg(out.svg);
@@ -115,9 +144,9 @@ function Figure({ kind, code }: { kind: "mermaid" | "svg"; code: string }) {
         <img className="ai-figure-body" alt="" src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(code.trim())}`} />
       ) : svg ? (
         // mermaid sanitizes its own output (securityLevel "strict").
-        <div className="ai-figure-body" dangerouslySetInnerHTML={{ __html: svg }} />
+        <div className="ai-figure-body ai-figure-themed" dangerouslySetInnerHTML={{ __html: svg }} />
       ) : (
-        <div className="ai-figure-body h-24 animate-pulse" />
+        <div className="ai-figure-body ai-figure-themed h-24 animate-pulse" />
       )}
     </div>
   );
